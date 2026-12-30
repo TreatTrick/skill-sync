@@ -302,12 +302,44 @@ impl GithubRepositoryService {
             .get("sha")
             .and_then(|v| v.as_str())
             .map(String::from);
-        let content_b64 = content_json
-            .get("content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Vault("manifest content missing".into()))?;
+        let encoding = content_json.get("encoding").and_then(|v| v.as_str());
+        let content_b64 = if matches!(encoding, Some("none") | None)
+            && content_json
+                .get("content")
+                .and_then(|v| v.as_str())
+                .is_none_or(str::is_empty)
+        {
+            let sha = manifest_sha
+                .as_deref()
+                .ok_or_else(|| AppError::Vault("manifest blob sha missing".into()))?;
+            if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(AppError::Vault("manifest blob sha is invalid".into()));
+            }
+            let blob_path = format!("/repos/{}/{}/git/blobs/{sha}", remote.owner, remote.repo);
+            let blob_resp = self.client.get(&self.url(&blob_path)).await?;
+            if !blob_resp.status().is_success() {
+                return Ok(check_with_head(
+                    remote,
+                    GithubVaultStatus::RepositoryUnavailable,
+                    head_sha,
+                    manifest_sha,
+                ));
+            }
+            let blob_json: serde_json::Value = blob_resp.json().await.map_err(map_http_err)?;
+            blob_json
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .ok_or_else(|| AppError::Vault("manifest blob content missing".into()))?
+        } else {
+            content_json
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .ok_or_else(|| AppError::Vault("manifest content missing".into()))?
+        };
         let manifest_bytes = base64::engine::general_purpose::STANDARD
-            .decode(content_b64.replace('\n', ""))
+            .decode(content_b64.replace(['\r', '\n'], ""))
             .map_err(|e| AppError::Vault(format!("manifest base64 decode: {e}")))?;
         match VaultManifest::parse_validated(&manifest_bytes) {
             Ok(_) => Ok(check_with_head(
@@ -962,6 +994,44 @@ mod tests {
         };
         let check = svc.initialize_vault(req).await.unwrap();
         assert_eq!(check.status, GithubVaultStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn check_vault_ready_when_manifest_uses_git_blob_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/octocat/vault/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([ { "name": "main", "commit": { "sha": "headsha" } } ]),
+            ))
+            .mount(&server)
+            .await;
+        let git_sha = "3333333333333333333333333333333333333333";
+        let manifest = VaultManifest::empty("device-test");
+        let content = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&manifest).unwrap());
+        Mock::given(method("GET"))
+            .and(path("/repos/octocat/vault/contents/manifest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": git_sha,
+                "encoding": "none",
+                "content": ""
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/octocat/vault/git/blobs/{git_sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": git_sha,
+                "encoding": "base64",
+                "content": content
+            })))
+            .mount(&server)
+            .await;
+        let svc = build_service(&server).await;
+        let check = svc.check_vault(&remote_cfg()).await.unwrap();
+        assert_eq!(check.status, GithubVaultStatus::Ready);
+        assert_eq!(check.manifest_sha.as_deref(), Some(git_sha));
     }
 
     #[tokio::test]

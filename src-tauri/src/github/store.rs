@@ -43,7 +43,7 @@ impl RemoteStore for GitHubVaultStore {
         let content_path = self.contents_path("manifest.json", &commit_sha);
         let response = self.api.get_path(&content_path).await?;
         let body = response_json(response, "fetch manifest").await?;
-        let bytes = decode_content(&body, "manifest")?;
+        let bytes = self.decode_contents_or_git_blob(&body, "manifest").await?;
         let manifest = VaultManifest::parse_validated(&bytes)
             .map_err(|_| AppError::VaultStateChanged("remote manifest is invalid".into()))?;
         Ok(RemoteSnapshot {
@@ -64,7 +64,7 @@ impl RemoteStore for GitHubVaultStore {
             .get_path(&self.contents_path(blob_path, &self.repository.branch))
             .await?;
         let body = response_json(response, "fetch blob").await?;
-        let bytes = decode_content(&body, "blob")?;
+        let bytes = self.decode_contents_or_git_blob(&body, "blob").await?;
         let actual_hash = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
         if actual_hash != expected_hash {
             return Err(AppError::Vault(format!(
@@ -256,6 +256,34 @@ impl GitHubVaultStore {
         format!("{}?{}", url.path(), url.query().unwrap_or_default())
     }
 
+    /// 解码 Contents API 响应；当文件超过 1 MB 时 GitHub 返回 `encoding: "none"` 且 `content: ""`，
+    /// 此时凭校验过的 40 位 Git blob SHA 回退请求 Git Blobs API 获取 base64 内容。
+    async fn decode_contents_or_git_blob(
+        &self,
+        body: &serde_json::Value,
+        resource: &str,
+    ) -> Result<Vec<u8>> {
+        match body.get("encoding").and_then(|v| v.as_str()) {
+            Some("base64") => decode_content(body, resource),
+            Some("none") | None => {
+                let sha = body
+                    .get("sha")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| AppError::Vault(format!("{resource} response missing sha")))?;
+                let sha = validate_git_sha(sha, resource)?;
+                let response = self
+                    .api
+                    .get_path(&self.git_path(&format!("blobs/{sha}")))
+                    .await?;
+                let blob_body = response_json(response, &format!("fetch {resource} blob")).await?;
+                decode_content(&blob_body, resource)
+            }
+            Some(_) => Err(AppError::Vault(format!(
+                "{resource} response is not base64 encoded"
+            ))),
+        }
+    }
+
     async fn fetch_head(&self) -> Result<String> {
         let response = self.api.get_path(&self.head_path()).await?;
         let body = response_json(response, "fetch branch ref").await?;
@@ -322,6 +350,15 @@ async fn response_error(response: reqwest::Response, operation: &str) -> AppErro
         404 => AppError::VaultStateChanged(format!("{operation} resource not found")),
         _ => AppError::Vault(format!("{operation} failed with status {status}")),
     }
+}
+
+fn validate_git_sha<'a>(sha: &'a str, resource: &str) -> Result<&'a str> {
+    if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::Vault(format!(
+            "{resource} response has invalid git blob sha"
+        )));
+    }
+    Ok(sha)
 }
 
 fn decode_content(body: &serde_json::Value, resource: &str) -> Result<Vec<u8>> {
@@ -586,6 +623,122 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(content_body(b"not-the-expected-bytes", "blob-sha")),
             )
+            .mount(&server)
+            .await;
+
+        let result = store(&server)
+            .await
+            .fetch_blob(&blob_path, expected_hash)
+            .await;
+        assert!(matches!(result, Err(crate::errors::AppError::Vault(_))));
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_falls_back_to_git_blob_api_when_contents_encoding_is_none() {
+        let server = MockServer::start().await;
+        let bytes = b"large-blob-bytes";
+        let hash = format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
+        let blob_path = format!("blobs/sha256/{}.skill.zip", &hash[7..]);
+        let git_sha = "1111111111111111111111111111111111111111";
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/vault/contents/{blob_path}")))
+            .and(query_param("ref", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": git_sha,
+                "encoding": "none",
+                "content": "",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/vault/git/blobs/{git_sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(content_body(bytes, git_sha)))
+            .mount(&server)
+            .await;
+
+        let actual = store(&server)
+            .await
+            .fetch_blob(&blob_path, &hash)
+            .await
+            .unwrap();
+        assert_eq!(actual, bytes);
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_falls_back_to_git_blob_api_when_contents_encoding_is_none() {
+        let server = MockServer::start().await;
+        let manifest = VaultManifest::empty("device");
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let git_sha = "2222222222222222222222222222222222222222";
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/vault/git/ref/heads/main"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "object": { "sha": "head" } })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/vault/contents/manifest.json"))
+            .and(query_param("ref", "head"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": git_sha,
+                "encoding": "none",
+                "content": "",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/vault/git/blobs/{git_sha}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(content_body(&manifest_bytes, git_sha)),
+            )
+            .mount(&server)
+            .await;
+
+        let snapshot = store(&server).await.fetch_manifest().await.unwrap();
+        assert_eq!(snapshot.commit_sha, "head");
+        assert_eq!(snapshot.manifest, manifest);
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_rejects_non_base64_unknown_encoding() {
+        let server = MockServer::start().await;
+        let expected_hash =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_path = format!("blobs/sha256/{}.skill.zip", &expected_hash[7..]);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/vault/contents/{blob_path}")))
+            .and(query_param("ref", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "1111111111111111111111111111111111111111",
+                "encoding": "utf-8",
+                "content": "raw",
+            })))
+            .mount(&server)
+            .await;
+
+        let result = store(&server)
+            .await
+            .fetch_blob(&blob_path, expected_hash)
+            .await;
+        assert!(matches!(result, Err(crate::errors::AppError::Vault(_))));
+    }
+
+    #[tokio::test]
+    async fn fetch_blob_rejects_invalid_git_sha_on_none_encoding() {
+        let server = MockServer::start().await;
+        let expected_hash =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_path = format!("blobs/sha256/{}.skill.zip", &expected_hash[7..]);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/vault/contents/{blob_path}")))
+            .and(query_param("ref", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "../not-a-sha",
+                "encoding": "none",
+                "content": "",
+            })))
             .mount(&server)
             .await;
 
