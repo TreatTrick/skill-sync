@@ -15,12 +15,13 @@ use crate::portable_path::collision_key;
 use crate::progress::ProgressReporter;
 use crate::remote_store::RemoteStore;
 use crate::skill::{namespace_value, SkillNamespace};
+use crate::symlink::{canonicalize_targets, symlink_key, SymlinkTarget};
 use crate::sync_state::{RemoteIdentity, SkillSyncState, SyncState};
 use crate::vault_manifest::{VaultManifest, VaultSkill};
 
 use super::model::{
-    BaseAdoption, BlockedSkill, CommitSummary, Conflict, ConflictReason, DeleteDirection, SyncPlan,
-    SyncSkillEntry, SyncStatus,
+    BaseAdoption, BlockedSkill, CommitSummary, Conflict, ConflictReason, DeleteDirection,
+    SymlinkSyncPlan, SymlinkSyncStatus, SyncPlan, SyncSkillEntry, SyncStatus,
 };
 
 // ---- build_plan / merge_plan ----
@@ -266,6 +267,89 @@ fn namespace_matches_id(id: &str, namespace: SkillNamespace) -> bool {
         .is_some_and(|(prefix, name)| !name.is_empty() && prefix == namespace_value(namespace))
 }
 
+/// 计算软链接配置列表的三方比对计划（纯函数）。
+pub(crate) fn derive_symlink_plan(
+    base: Option<&[SymlinkTarget]>,
+    local: &[SymlinkTarget],
+    remote: &[SymlinkTarget],
+) -> SymlinkSyncPlan {
+    let local_c = canonicalize_targets(local);
+    let remote_c = canonicalize_targets(remote);
+    let base_c = base.map(canonicalize_targets);
+
+    let local_keys: BTreeSet<String> = local_c.iter().map(|t| symlink_key(&t.path)).collect();
+    let remote_keys: BTreeSet<String> = remote_c.iter().map(|t| symlink_key(&t.path)).collect();
+    let base_keys: BTreeSet<String> = base_c
+        .as_ref()
+        .map(|items| items.iter().map(|t| symlink_key(&t.path)).collect())
+        .unwrap_or_default();
+
+    let added_locally = local_c
+        .iter()
+        .filter(|t| !base_keys.contains(&symlink_key(&t.path)))
+        .map(|t| t.path.clone())
+        .collect();
+    let removed_locally = base_c
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|t| !local_keys.contains(&symlink_key(&t.path)))
+                .map(|t| t.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let added_remotely = remote_c
+        .iter()
+        .filter(|t| !base_keys.contains(&symlink_key(&t.path)))
+        .map(|t| t.path.clone())
+        .collect();
+    let removed_remotely = base_c
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|t| !remote_keys.contains(&symlink_key(&t.path)))
+                .map(|t| t.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (status, needs_base_adoption) = if local_c == remote_c {
+        let adopt = match base_c.as_ref() {
+            Some(b) => *b != local_c,
+            None => !local_c.is_empty(),
+        };
+        (SymlinkSyncStatus::Synced, adopt)
+    } else if let Some(b) = base_c.as_ref() {
+        if remote_c == *b {
+            (SymlinkSyncStatus::LocalUpdate, false)
+        } else if local_c == *b {
+            (SymlinkSyncStatus::RemoteUpdate, false)
+        } else {
+            (SymlinkSyncStatus::Conflict, false)
+        }
+    } else if local_c.is_empty() {
+        (SymlinkSyncStatus::RemoteUpdate, false)
+    } else if remote_c.is_empty() {
+        (SymlinkSyncStatus::LocalUpdate, false)
+    } else {
+        (SymlinkSyncStatus::Conflict, false)
+    };
+
+    SymlinkSyncPlan {
+        status,
+        local: local_c,
+        remote: remote_c,
+        base: base_c,
+        added_locally,
+        removed_locally,
+        added_remotely,
+        removed_remotely,
+        needs_base_adoption,
+    }
+}
+
 /// 把 base/local/remote 三方按 13 行真值表合并成 SyncPlan。纯函数，不含 IO，
 /// 供 build_plan 与测试直接调用。不写本地、不上传、不下载、不删除。
 #[allow(clippy::too_many_arguments)]
@@ -277,6 +361,8 @@ pub(crate) fn merge_plan(
     scan_collisions: &[ScanCollision],
     limits: &LimitsConfig,
     expected_remote_commit: &str,
+    base_symlinks: Option<&[SymlinkTarget]>,
+    local_symlinks: &[SymlinkTarget],
 ) -> Result<SyncPlan> {
     let mut local_ids = HashSet::new();
     for skill in local {
@@ -519,6 +605,8 @@ pub(crate) fn merge_plan(
     let delete_guard_tripped =
         delete_count > limits.max_auto_delete || (tracked > 0 && delete_count * 2 > tracked);
 
+    let symlink_plan = derive_symlink_plan(base_symlinks, local_symlinks, &remote.symlinks);
+
     let mut state_ids: HashSet<&str> = HashSet::new();
     for a in &base_adoptions {
         state_ids.insert(a.skill_id.as_str());
@@ -526,9 +614,11 @@ pub(crate) fn merge_plan(
     for r in &base_removals {
         state_ids.insert(r.as_str());
     }
-    let local_state_updates = state_ids.len();
+    let local_state_updates = state_ids.len() + usize::from(symlink_plan.needs_base_adoption);
 
-    let will_create_commit = !uploads.is_empty() || !delete_remote.is_empty();
+    let will_create_commit = !uploads.is_empty()
+        || !delete_remote.is_empty()
+        || symlink_plan.status == SymlinkSyncStatus::LocalUpdate;
 
     let commit_summary = CommitSummary {
         uploads: uploads.len(),
@@ -554,6 +644,7 @@ pub(crate) fn merge_plan(
         base_removals,
         will_create_commit,
         commit_summary,
+        symlink_plan,
     };
     plan.plan_fingerprint = compute_fingerprint(&plan)?;
     Ok(plan)
@@ -594,12 +685,21 @@ struct FpAdoption<'a> {
 }
 
 #[derive(Serialize)]
+struct FpSymlinks<'a> {
+    status: SymlinkSyncStatus,
+    local: &'a [SymlinkTarget],
+    remote: &'a [SymlinkTarget],
+    needs_base_adoption: bool,
+}
+
+#[derive(Serialize)]
 struct FpInput<'a> {
     expected_remote_commit: &'a str,
     delete_guard_tripped: bool,
     base_adoptions: Vec<FpAdoption<'a>>,
     base_removals: Vec<&'a str>,
     entries: Vec<FpEntry<'a>>,
+    symlinks: FpSymlinks<'a>,
 }
 
 fn fingerprint_input(plan: &SyncPlan) -> FpInput<'_> {
@@ -643,6 +743,12 @@ fn fingerprint_input(plan: &SyncPlan) -> FpInput<'_> {
         base_adoptions: adoptions,
         base_removals: removals,
         entries,
+        symlinks: FpSymlinks {
+            status: plan.symlink_plan.status,
+            local: &plan.symlink_plan.local,
+            remote: &plan.symlink_plan.remote,
+            needs_base_adoption: plan.symlink_plan.needs_base_adoption,
+        },
     }
 }
 
@@ -808,6 +914,8 @@ pub(crate) async fn build_plan_with_cache_and_progress<S: RemoteStore>(
         &scan.collisions,
         &config.limits,
         &snapshot.commit_sha,
+        state.symlinks_base.as_deref(),
+        &config.symlinks,
     )?;
     plan.warnings.extend(scan.warnings);
     drop(batch);
@@ -887,7 +995,7 @@ mod tests {
     }
 
     fn healthy_roots() -> Vec<ScanRootStatus> {
-        [Agents, Codex, ClaudeCode]
+        [Agents]
             .iter()
             .map(|ns| ScanRootStatus {
                 namespace: *ns,
@@ -926,6 +1034,8 @@ mod tests {
             &[],
             &LimitsConfig::default(),
             "commit-sha",
+            None,
+            &[],
         )
         .unwrap()
     }
@@ -940,19 +1050,19 @@ mod tests {
 
     #[test]
     fn base_empty_local_only_is_local_update() {
-        let plan = merge(&[], &[lid("codex:demo", HASH_L, Codex, "demo")], &[]);
-        let e = entry_of(&plan, "codex:demo");
+        let plan = merge(&[], &[lid("agents:demo", HASH_L, Agents, "demo")], &[]);
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::LocalUpdate);
         assert_eq!(e.local_hash.as_deref(), Some(HASH_L));
-        assert!(plan.uploads.iter().any(|a| a == "upload:codex:demo"));
+        assert!(plan.uploads.iter().any(|a| a == "upload:agents:demo"));
         assert!(plan.will_create_commit);
         assert!(plan.base_adoptions.is_empty());
     }
 
     #[test]
     fn base_empty_remote_only_is_remote_update() {
-        let plan = merge(&[], &[], &[vskill("codex:demo", HASH_R, Codex, "demo")]);
-        let e = entry_of(&plan, "codex:demo");
+        let plan = merge(&[], &[], &[vskill("agents:demo", HASH_R, Agents, "demo")]);
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::RemoteUpdate);
         assert_eq!(e.remote_hash.as_deref(), Some(HASH_R));
         assert_eq!(e.relative_dir.as_deref(), Some("demo"));
@@ -963,13 +1073,13 @@ mod tests {
     fn base_empty_both_same_emits_base_adoption_without_writing_state() {
         let plan = merge(
             &[],
-            &[lid("codex:demo", HASH_LR, Codex, "demo")],
-            &[vskill("codex:demo", HASH_LR, Codex, "demo")],
+            &[lid("agents:demo", HASH_LR, Agents, "demo")],
+            &[vskill("agents:demo", HASH_LR, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Synced);
         assert_eq!(plan.base_adoptions.len(), 1);
-        assert_eq!(plan.base_adoptions[0].skill_id, "codex:demo");
+        assert_eq!(plan.base_adoptions[0].skill_id, "agents:demo");
         assert_eq!(plan.base_adoptions[0].hash, HASH_LR);
         assert!(!plan.will_create_commit);
     }
@@ -977,11 +1087,11 @@ mod tests {
     #[test]
     fn both_same_new_hash_advances_existing_base() {
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
-            &[lid("codex:demo", HASH_LR, Codex, "demo")],
-            &[vskill("codex:demo", HASH_LR, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
+            &[lid("agents:demo", HASH_LR, Agents, "demo")],
+            &[vskill("agents:demo", HASH_LR, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Synced);
         assert_eq!(plan.base_adoptions.len(), 1);
         assert_eq!(plan.base_adoptions[0].hash, HASH_LR);
@@ -990,11 +1100,11 @@ mod tests {
     #[test]
     fn both_same_current_base_emits_no_adoption() {
         let plan = merge(
-            &[("codex:demo", HASH_LR, Codex, "demo")],
-            &[lid("codex:demo", HASH_LR, Codex, "demo")],
-            &[vskill("codex:demo", HASH_LR, Codex, "demo")],
+            &[("agents:demo", HASH_LR, Agents, "demo")],
+            &[lid("agents:demo", HASH_LR, Agents, "demo")],
+            &[vskill("agents:demo", HASH_LR, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Synced);
         assert!(plan.base_adoptions.is_empty());
     }
@@ -1003,10 +1113,10 @@ mod tests {
     fn base_empty_both_different_is_same_name_conflict() {
         let plan = merge(
             &[],
-            &[lid("codex:demo", HASH_L, Codex, "demo")],
-            &[vskill("codex:demo", HASH_R, Codex, "demo")],
+            &[lid("agents:demo", HASH_L, Agents, "demo")],
+            &[vskill("agents:demo", HASH_R, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Conflict);
         assert_eq!(e.conflict_reason, Some(ConflictReason::SameNameFirstSeen));
         assert_eq!(plan.conflicts.len(), 1);
@@ -1015,11 +1125,11 @@ mod tests {
     #[test]
     fn local_deleted_remote_base_is_local_deleted() {
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
             &[],
-            &[vskill("codex:demo", HASH_B, Codex, "demo")],
+            &[vskill("agents:demo", HASH_B, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::LocalDeleted);
         assert_eq!(e.delete_direction, Some(DeleteDirection::DeleteRemote));
         assert!(plan.will_create_commit);
@@ -1028,11 +1138,11 @@ mod tests {
     #[test]
     fn local_deleted_remote_changed_is_conflict() {
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
             &[],
-            &[vskill("codex:demo", HASH_R, Codex, "demo")],
+            &[vskill("agents:demo", HASH_R, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Conflict);
         assert_eq!(
             e.conflict_reason,
@@ -1043,11 +1153,11 @@ mod tests {
     #[test]
     fn remote_deleted_local_base_is_remote_deleted() {
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
-            &[lid("codex:demo", HASH_B, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
+            &[lid("agents:demo", HASH_B, Agents, "demo")],
             &[],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::RemoteDeleted);
         assert_eq!(e.delete_direction, Some(DeleteDirection::DeleteLocal));
         assert!(!plan.will_create_commit);
@@ -1056,11 +1166,11 @@ mod tests {
     #[test]
     fn remote_deleted_local_changed_is_conflict() {
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
-            &[lid("codex:demo", HASH_L, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
+            &[lid("agents:demo", HASH_L, Agents, "demo")],
             &[],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Conflict);
         assert_eq!(
             e.conflict_reason,
@@ -1070,23 +1180,26 @@ mod tests {
 
     #[test]
     fn both_deleted_emits_base_removal_without_writing_state() {
-        let plan = merge(&[("codex:demo", HASH_B, Codex, "demo")], &[], &[]);
-        let e = entry_of(&plan, "codex:demo");
+        let plan = merge(&[("agents:demo", HASH_B, Agents, "demo")], &[], &[]);
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::BothDeleted);
-        assert_eq!(plan.base_removals, vec!["codex:demo".to_string()]);
+        assert_eq!(plan.base_removals, vec!["agents:demo".to_string()]);
         assert!(!plan.will_create_commit);
     }
 
     #[test]
     fn both_deleted_base_does_not_collide_with_remote_new_target() {
         let plan = merge(
-            &[("codex:old", HASH_B, Codex, "demo")],
+            &[("agents:old", HASH_B, Agents, "demo")],
             &[],
-            &[vskill("codex:new", HASH_R, Codex, "demo")],
+            &[vskill("agents:new", HASH_R, Agents, "demo")],
         );
-        assert_eq!(entry_of(&plan, "codex:old").status, SyncStatus::BothDeleted);
         assert_eq!(
-            entry_of(&plan, "codex:new").status,
+            entry_of(&plan, "agents:old").status,
+            SyncStatus::BothDeleted
+        );
+        assert_eq!(
+            entry_of(&plan, "agents:new").status,
             SyncStatus::RemoteUpdate
         );
         assert!(plan.blocked.is_empty());
@@ -1097,14 +1210,14 @@ mod tests {
     /// 一个含 adoption + removal + conflict 的丰富计划，用于 fingerprint 测试。
     fn rich_plan() -> SyncPlan {
         let base = base_map(&[
-            ("codex:adv", HASH_B, Codex, "adv"),
-            ("codex:del", HASH_B, Codex, "del"),
-            ("codex:cnf", HASH_B, Codex, "cnf"),
+            ("agents:adv", HASH_B, Agents, "adv"),
+            ("agents:del", HASH_B, Agents, "del"),
+            ("agents:cnf", HASH_B, Agents, "cnf"),
         ]);
-        let local = vec![lid("codex:adv", HASH_LR, Codex, "adv")];
+        let local = vec![lid("agents:adv", HASH_LR, Agents, "adv")];
         let remote = vec![
-            vskill("codex:adv", HASH_LR, Codex, "adv"),
-            vskill("codex:cnf", HASH_R, Codex, "cnf"),
+            vskill("agents:adv", HASH_LR, Agents, "adv"),
+            vskill("agents:cnf", HASH_R, Agents, "cnf"),
         ];
         merge_plan(
             &base,
@@ -1114,6 +1227,8 @@ mod tests {
             &[],
             &LimitsConfig::default(),
             "commit-sha",
+            None,
+            &[],
         )
         .unwrap()
     }
@@ -1145,11 +1260,18 @@ mod tests {
         p.delete_guard_tripped = !p.delete_guard_tripped;
         check(p, "delete_guard_tripped");
         let mut p = base_plan.clone();
-        p.entries[0].action_id = "x:codex:adv".into();
+        p.entries[0].action_id = "x:agents:adv".into();
         check(p, "action_id");
         let mut p = base_plan.clone();
-        p.entries[0].namespace = Agents;
-        check(p, "namespace");
+        p.entries[0].name = "ignored".into();
+        p.symlink_plan.status = SymlinkSyncStatus::LocalUpdate;
+        check(p, "symlink_plan.status");
+        let mut p = base_plan.clone();
+        p.symlink_plan.local.push(SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: None,
+        });
+        check(p, "symlink_plan.local");
         let mut p = base_plan.clone();
         p.entries[0].folder_name = "other".into();
         check(p, "folder_name");
@@ -1184,13 +1306,13 @@ mod tests {
         p.entries[0].blocked_reason = Some("r".into());
         check(p, "blocked_reason");
         let mut p = base_plan.clone();
-        p.base_adoptions[0].skill_id = "codex:other".into();
+        p.base_adoptions[0].skill_id = "agents:other".into();
         check(p, "adoption skill_id");
         let mut p = base_plan.clone();
         p.base_adoptions[0].hash = "sha256:aaaa".into();
         check(p, "adoption hash");
         let mut p = base_plan.clone();
-        p.base_removals.push("codex:extra".into());
+        p.base_removals.push("agents:extra".into());
         check(p, "removal membership");
     }
 
@@ -1234,18 +1356,18 @@ mod tests {
     }
 
     // golden vector 锁定 canonical serialization；rich_plan 含非空 adoption+removal。
-    const GOLDEN_JSON: &str = "{\"expected_remote_commit\":\"commit-sha\",\"delete_guard_tripped\":false,\"base_adoptions\":[{\"skill_id\":\"codex:adv\",\"hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\"}],\"base_removals\":[\"codex:del\"],\"entries\":[{\"action_id\":\"both_deleted:codex:del\",\"namespace\":\"codex\",\"folder_name\":\"del\",\"relative_dir\":\"del\",\"status\":\"both_deleted\",\"local_hash\":null,\"remote_hash\":null,\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":null,\"remote_blob\":null,\"delete_direction\":null,\"conflict_reason\":null,\"blocked_reason\":null},{\"action_id\":\"conflict:codex:cnf\",\"namespace\":\"codex\",\"folder_name\":\"cnf\",\"relative_dir\":\"cnf\",\"status\":\"conflict\",\"local_hash\":null,\"remote_hash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":null,\"remote_blob\":\"blobs/sha256/2222222222222222222222222222222222222222222222222222222222222222.skill.zip\",\"delete_direction\":\"delete_remote\",\"conflict_reason\":\"local_deleted_remote_changed\",\"blocked_reason\":null},{\"action_id\":\"synced:codex:adv\",\"namespace\":\"codex\",\"folder_name\":\"adv\",\"relative_dir\":\"adv\",\"status\":\"synced\",\"local_hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"remote_hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":\"/home/x/adv\",\"remote_blob\":\"blobs/sha256/4444444444444444444444444444444444444444444444444444444444444444.skill.zip\",\"delete_direction\":null,\"conflict_reason\":null,\"blocked_reason\":null}]}";
+    const GOLDEN_JSON: &str = "{\"expected_remote_commit\":\"commit-sha\",\"delete_guard_tripped\":false,\"base_adoptions\":[{\"skill_id\":\"agents:adv\",\"hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\"}],\"base_removals\":[\"agents:del\"],\"entries\":[{\"action_id\":\"both_deleted:agents:del\",\"namespace\":\"agents\",\"folder_name\":\"del\",\"relative_dir\":\"del\",\"status\":\"both_deleted\",\"local_hash\":null,\"remote_hash\":null,\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":null,\"remote_blob\":null,\"delete_direction\":null,\"conflict_reason\":null,\"blocked_reason\":null},{\"action_id\":\"conflict:agents:cnf\",\"namespace\":\"agents\",\"folder_name\":\"cnf\",\"relative_dir\":\"cnf\",\"status\":\"conflict\",\"local_hash\":null,\"remote_hash\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":null,\"remote_blob\":\"blobs/sha256/2222222222222222222222222222222222222222222222222222222222222222.skill.zip\",\"delete_direction\":\"delete_remote\",\"conflict_reason\":\"local_deleted_remote_changed\",\"blocked_reason\":null},{\"action_id\":\"synced:agents:adv\",\"namespace\":\"agents\",\"folder_name\":\"adv\",\"relative_dir\":\"adv\",\"status\":\"synced\",\"local_hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"remote_hash\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"base_hash\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"local_path\":\"/home/x/adv\",\"remote_blob\":\"blobs/sha256/4444444444444444444444444444444444444444444444444444444444444444.skill.zip\",\"delete_direction\":null,\"conflict_reason\":null,\"blocked_reason\":null}],\"symlinks\":{\"status\":\"synced\",\"local\":[],\"remote\":[],\"needs_base_adoption\":false}}";
     const GOLDEN_FP: &str =
-        "sha256:0668805e79203b0bbf4958e1ef2fe71a635deb9bd0586386325a27bb67be0eb9";
+        "sha256:e180c8c45b817dd50e0362fdcaf7b6d76671f0a98124e5f971b330861fed93a3";
 
     #[test]
     fn duplicate_action_id_is_blocked() {
         fn dummy(action_id: &str) -> SyncSkillEntry {
             SyncSkillEntry {
                 action_id: action_id.into(),
-                skill_id: "codex:x".into(),
+                skill_id: "agents:x".into(),
                 name: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 folder_name: String::new(),
                 relative_dir: None,
                 status: SyncStatus::Synced,
@@ -1286,60 +1408,58 @@ mod tests {
 
     #[test]
     fn unreadable_root_does_not_infer_local_deletes() {
-        let roots = vec![
-            root(Codex, true, false, false),
-            root(Agents, true, true, true),
-            root(ClaudeCode, true, true, true),
-        ];
+        let roots = vec![root(Agents, true, false, false)];
         let plan = merge_plan(
-            &base_map(&[("codex:demo", HASH_B, Codex, "demo")]),
+            &base_map(&[("agents:demo", HASH_B, Agents, "demo")]),
             &[],
-            &manifest_of(&[vskill("codex:demo", HASH_B, Codex, "demo")]),
+            &manifest_of(&[vskill("agents:demo", HASH_B, Agents, "demo")]),
             &roots,
             &[],
             &LimitsConfig::default(),
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Unknown);
     }
 
     #[test]
     fn empty_scan_does_not_delete_tracked_skills() {
         // scan_complete=false 表示扫描未完成（空扫描），不得推断删除
-        let roots = vec![
-            root(Codex, true, true, false),
-            root(Agents, true, true, true),
-            root(ClaudeCode, true, true, true),
-        ];
+        let roots = vec![root(Agents, true, true, false)];
         let plan = merge_plan(
-            &base_map(&[("codex:demo", HASH_B, Codex, "demo")]),
+            &base_map(&[("agents:demo", HASH_B, Agents, "demo")]),
             &[],
             &manifest_of(&[]),
             &roots,
             &[],
             &LimitsConfig::default(),
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Unknown);
     }
 
     #[test]
     fn missing_namespace_status_does_not_infer_local_deletes() {
         let plan = merge_plan(
-            &base_map(&[("codex:demo", HASH_B, Codex, "demo")]),
+            &base_map(&[("agents:demo", HASH_B, Agents, "demo")]),
             &[],
-            &manifest_of(&[vskill("codex:demo", HASH_B, Codex, "demo")]),
+            &manifest_of(&[vskill("agents:demo", HASH_B, Agents, "demo")]),
             &[],
             &[],
             &LimitsConfig::default(),
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        assert_eq!(entry_of(&plan, "codex:demo").status, SyncStatus::Unknown);
+        assert_eq!(entry_of(&plan, "agents:demo").status, SyncStatus::Unknown);
     }
 
     #[test]
@@ -1348,10 +1468,10 @@ mod tests {
         let mut base_entries: Vec<(&str, &str, SkillNamespace, &str)> = Vec::new();
         let mut remote_skills: Vec<VaultSkill> = Vec::new();
         for i in 0..11 {
-            let id = Box::leak(format!("codex:s{i}").into_boxed_str());
+            let id = Box::leak(format!("agents:s{i}").into_boxed_str());
             let folder = Box::leak(format!("s{i}").into_boxed_str());
-            base_entries.push((id, HASH_B, Codex, folder));
-            remote_skills.push(vskill(id, HASH_B, Codex, folder));
+            base_entries.push((id, HASH_B, Agents, folder));
+            remote_skills.push(vskill(id, HASH_B, Agents, folder));
         }
         let limits = LimitsConfig {
             max_auto_delete: 10,
@@ -1365,6 +1485,8 @@ mod tests {
             &[],
             &limits,
             "c",
+            None,
+            &[],
         )
         .unwrap();
         assert!(plan.delete_guard_tripped);
@@ -1374,11 +1496,11 @@ mod tests {
     fn delete_guard_counts_delete_side_conflicts() {
         // row 10 (local_deleted_remote_changed) 与 row 12 (remote_deleted_local_changed) 都算删除侧
         let base = base_map(&[
-            ("codex:r10", HASH_B, Codex, "r10"),
-            ("codex:r12", HASH_B, Codex, "r12"),
+            ("agents:r10", HASH_B, Agents, "r10"),
+            ("agents:r12", HASH_B, Agents, "r12"),
         ]);
-        let local = vec![lid("codex:r12", HASH_L, Codex, "r12")]; // l!=b -> row 12
-        let remote = vec![vskill("codex:r10", HASH_R, Codex, "r10")]; // r!=b -> row 10
+        let local = vec![lid("agents:r12", HASH_L, Agents, "r12")]; // l!=b -> row 12
+        let remote = vec![vskill("agents:r10", HASH_R, Agents, "r10")]; // r!=b -> row 10
         let limits = LimitsConfig {
             max_auto_delete: 1,
             ..LimitsConfig::default()
@@ -1391,6 +1513,8 @@ mod tests {
             &[],
             &limits,
             "c",
+            None,
+            &[],
         )
         .unwrap();
         assert!(plan.delete_guard_tripped);
@@ -1398,20 +1522,10 @@ mod tests {
 
     #[test]
     fn unhealthy_namespace_only_blocks_deletes_for_that_namespace() {
-        // Codex root 不健康 -> Codex 删除推断变 Unknown；Agents root 健康 -> Agents 删除正常
-        let roots = vec![
-            root(Agents, true, true, true),
-            root(Codex, true, false, false),
-            root(ClaudeCode, true, true, true),
-        ];
-        let base = base_map(&[
-            ("agents:a", HASH_B, Agents, "a"),
-            ("codex:c", HASH_B, Codex, "c"),
-        ]);
-        let remote = vec![
-            vskill("agents:a", HASH_B, Agents, "a"),
-            vskill("codex:c", HASH_B, Codex, "c"),
-        ];
+        // Agents root 不健康 -> Agents 删除推断变 Unknown；Agents root 健康 -> Agents 删除正常
+        let roots = vec![root(Agents, true, false, false)];
+        let base = base_map(&[("agents:c", HASH_B, Agents, "c")]);
+        let remote = vec![vskill("agents:c", HASH_B, Agents, "c")];
         let plan = merge_plan(
             &base,
             &[],
@@ -1420,60 +1534,63 @@ mod tests {
             &[],
             &LimitsConfig::default(),
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        assert_eq!(entry_of(&plan, "agents:a").status, SyncStatus::LocalDeleted);
-        assert_eq!(entry_of(&plan, "codex:c").status, SyncStatus::Unknown);
+        assert_eq!(entry_of(&plan, "agents:c").status, SyncStatus::Unknown);
     }
 
     #[test]
     fn scan_collision_blocks_all_involved_paths() {
         let collision = ScanCollision {
-            namespace: Codex,
+            namespace: Agents,
             collision_key: "demo".into(),
             kind: crate::detect::ScanCollisionKind::NormalizedId,
-            skill_ids: vec!["codex:demo".into(), "codex:demo2".into()],
+            skill_ids: vec!["agents:demo".into(), "agents:demo2".into()],
             paths: vec!["/x/demo".into(), "/x/demo2".into()],
         };
         let plan = merge_plan(
-            &base_map(&[("codex:demo", HASH_B, Codex, "demo")]),
+            &base_map(&[("agents:demo", HASH_B, Agents, "demo")]),
             &[],
-            &manifest_of(&[vskill("codex:demo", HASH_B, Codex, "demo")]),
+            &manifest_of(&[vskill("agents:demo", HASH_B, Agents, "demo")]),
             &healthy_roots(),
             &[collision],
             &LimitsConfig::default(),
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        assert_eq!(entry_of(&plan, "codex:demo").status, SyncStatus::Blocked);
-        assert_eq!(entry_of(&plan, "codex:demo2").status, SyncStatus::Blocked);
-        assert!(plan.blocked.iter().any(|b| b.skill_id == "codex:demo"));
-        assert!(plan.blocked.iter().any(|b| b.skill_id == "codex:demo2"));
+        assert_eq!(entry_of(&plan, "agents:demo").status, SyncStatus::Blocked);
+        assert_eq!(entry_of(&plan, "agents:demo2").status, SyncStatus::Blocked);
+        assert!(plan.blocked.iter().any(|b| b.skill_id == "agents:demo"));
+        assert!(plan.blocked.iter().any(|b| b.skill_id == "agents:demo2"));
     }
 
     #[test]
     fn remote_or_merged_target_collision_blocks_all_involved_entries() {
-        // local skill codex:foo (folder demo) 与 remote skill codex:bar (folder demo) 同 namespace 同 folded folder
+        // local skill agents:foo (folder demo) 与 remote skill agents:bar (folder demo) 同 namespace 同 folded folder
         let plan = merge(
             &[],
-            &[lid("codex:foo", HASH_L, Codex, "demo")],
-            &[vskill("codex:bar", HASH_R, Codex, "demo")],
+            &[lid("agents:foo", HASH_L, Agents, "demo")],
+            &[vskill("agents:bar", HASH_R, Agents, "demo")],
         );
-        assert_eq!(entry_of(&plan, "codex:foo").status, SyncStatus::Blocked);
-        assert_eq!(entry_of(&plan, "codex:bar").status, SyncStatus::Blocked);
+        assert_eq!(entry_of(&plan, "agents:foo").status, SyncStatus::Blocked);
+        assert_eq!(entry_of(&plan, "agents:bar").status, SyncStatus::Blocked);
         assert_eq!(plan.blocked.len(), 2);
     }
 
     #[test]
     fn blocked_local_pack_is_not_inferred_as_local_delete() {
-        let mut local = lid("codex:demo", HASH_B, Codex, "demo");
+        let mut local = lid("agents:demo", HASH_B, Agents, "demo");
         local.blocked_reason = Some("skill zip exceeds limit".into());
         let plan = merge(
-            &[("codex:demo", HASH_B, Codex, "demo")],
+            &[("agents:demo", HASH_B, Agents, "demo")],
             &[local],
-            &[vskill("codex:demo", HASH_B, Codex, "demo")],
+            &[vskill("agents:demo", HASH_B, Agents, "demo")],
         );
-        let e = entry_of(&plan, "codex:demo");
+        let e = entry_of(&plan, "agents:demo");
         assert_eq!(e.status, SyncStatus::Blocked);
         assert!(plan.delete_remote.is_empty());
         assert!(plan.base_adoptions.is_empty());
@@ -1487,7 +1604,7 @@ mod tests {
         };
         let big = VaultSkill {
             size: 100,
-            ..vskill("codex:demo", HASH_R, Codex, "demo")
+            ..vskill("agents:demo", HASH_R, Agents, "demo")
         };
         let plan = merge_plan(
             &base_map(&[]),
@@ -1497,9 +1614,11 @@ mod tests {
             &[],
             &limits,
             "c",
+            None,
+            &[],
         )
         .unwrap();
-        assert_eq!(entry_of(&plan, "codex:demo").status, SyncStatus::Blocked);
+        assert_eq!(entry_of(&plan, "agents:demo").status, SyncStatus::Blocked);
     }
 
     // ---- build_plan 预检（async）----
@@ -1573,5 +1692,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Config(_)));
+    }
+
+    #[test]
+    fn derive_symlink_plan_handles_all_cases() {
+        let claude = SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: Some("Claude".into()),
+        };
+        let codex = SymlinkTarget {
+            path: "~/.codex/skills".into(),
+            label: Some("Codex".into()),
+        };
+        let cursor = SymlinkTarget {
+            path: "~/.cursor/skills".into(),
+            label: None,
+        };
+
+        // local == remote, no base -> synced + needs_base_adoption
+        let p = derive_symlink_plan(
+            None,
+            std::slice::from_ref(&claude),
+            std::slice::from_ref(&claude),
+        );
+        assert_eq!(p.status, SymlinkSyncStatus::Synced);
+        assert!(p.needs_base_adoption);
+
+        // no base, local only -> local_update
+        let p = derive_symlink_plan(None, std::slice::from_ref(&claude), &[]);
+        assert_eq!(p.status, SymlinkSyncStatus::LocalUpdate);
+        assert_eq!(p.added_locally, vec!["~/.claude/skills"]);
+
+        // no base, remote only -> remote_update
+        let p = derive_symlink_plan(None, &[], std::slice::from_ref(&codex));
+        assert_eq!(p.status, SymlinkSyncStatus::RemoteUpdate);
+        assert_eq!(p.added_remotely, vec!["~/.codex/skills"]);
+
+        // no base, both non-empty and different -> conflict
+        let p = derive_symlink_plan(
+            None,
+            std::slice::from_ref(&claude),
+            std::slice::from_ref(&codex),
+        );
+        assert_eq!(p.status, SymlinkSyncStatus::Conflict);
+
+        // with base, both changed -> conflict
+        let p = derive_symlink_plan(
+            Some(std::slice::from_ref(&claude)),
+            &[claude.clone(), cursor],
+            &[claude.clone(), codex],
+        );
+        assert_eq!(p.status, SymlinkSyncStatus::Conflict);
+        assert_eq!(p.added_locally, vec!["~/.cursor/skills"]);
+        assert_eq!(p.added_remotely, vec!["~/.codex/skills"]);
     }
 }

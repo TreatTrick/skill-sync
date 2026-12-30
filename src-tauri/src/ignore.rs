@@ -10,6 +10,7 @@ pub(crate) fn default_ignore() -> Vec<String> {
         "**/node_modules/**".into(),
         "**/.env".into(),
         "**/.DS_Store".into(),
+        "**/.system/**".into(),
         "**/cache/**".into(),
         "**/.cache/**".into(),
         "**/tmp/**".into(),

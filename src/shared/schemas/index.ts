@@ -12,6 +12,10 @@ export {
   githubVaultCheckSchema,
   namespaceSchema,
   recoveryInfoSchema,
+  symlinkBatchApplyResponseSchema,
+  symlinkMutationResponseSchema,
+  symlinkOverviewSchema,
+  symlinkTargetSchema,
   syncProgressEventSchema,
 } from './apiResponse'
 
@@ -19,6 +23,7 @@ export type {
   AppConfig,
   AppError,
   AppState,
+  ApplySymlinkResult,
   BaselineResult,
   CacheStats,
   BindGithubVaultRequest,
@@ -29,8 +34,13 @@ export type {
   GithubRepositoryDiscovery,
   GithubVaultCheck,
   InitializeGithubVaultRequest,
+  MergeConflictPolicy,
   RecoveryInfo,
   RemoteConfig,
+  SymlinkBatchApplyResponse,
+  SymlinkEntryStatus,
+  SymlinkMutationResponse,
+  SymlinkOverview,
   SyncProgressEvent,
 } from './apiResponse'
 

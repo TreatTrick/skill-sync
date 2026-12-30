@@ -4,7 +4,7 @@
   import { Check, LoaderCircle, Monitor, Moon, Sun } from '@lucide/svelte'
   import type { Component } from 'svelte'
 
-import { errorMessage, getAppState, openPath, resetIntroSeen, scanSkills } from '@/shared/lib'
+import { errorMessage, getAppState, getSymlinkOverview, openPath, resetIntroSeen } from '@/shared/lib'
   import { t } from '@/shared/i18n'
   import { languageState, themeState, type ThemeMode } from '@/shared/state'
   import {
@@ -35,10 +35,9 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
     queryKey: ['app-state'],
     queryFn: getAppState,
   }))
-  const scan = createQuery(() => ({
-    queryKey: ['scan-skills'],
-    queryFn: scanSkills,
-    enabled: appState.data?.configured ?? false,
+  const symlinks = createQuery(() => ({
+    queryKey: ['symlink-overview'],
+    queryFn: getSymlinkOverview,
   }))
   const cache = createQuery(() => ({
     queryKey: ['skill-pack-cache'],
@@ -181,6 +180,15 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
       clearCachePending = false
     }
   }
+  const handleSymlinksChanged = async (): Promise<void> => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['symlink-overview'] }),
+      queryClient.invalidateQueries({ queryKey: ['app-state'] }),
+      queryClient.invalidateQueries({ queryKey: ['scan-skills'] }),
+      queryClient.invalidateQueries({ queryKey: ['sync-plan'] }),
+    ])
+  }
+
   const updateActiveSection = (event: Event): void => {
     const view = event.currentTarget as HTMLDivElement
     const top = view.getBoundingClientRect().top
@@ -245,7 +253,13 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
           </section>
           <section id="settings-roots" class="sec">
             <h2>{t('settings.skillRoots')}</h2><p>{t('settings.skillRootsReadOnly')}</p>
-            <SkillRootsSection isLoading={scan.isLoading} roots={scan.data?.roots ?? []} onOpenPath={(path) => void openPath(path)} onCopyPath={(path) => void copyPath(path)} />
+            <SkillRootsSection
+              isLoading={symlinks.isLoading}
+              overview={symlinks.data}
+              onChanged={handleSymlinksChanged}
+              onOpenPath={(path) => void openPath(path)}
+              onCopyPath={(path) => void copyPath(path)}
+            />
           </section>
         {/if}
       </div>

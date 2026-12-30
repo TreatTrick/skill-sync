@@ -1,6 +1,40 @@
 import { z } from 'zod'
 
-import { namespaceSchema, recoveryInfoSchema } from '@/shared/schemas'
+import {
+  namespaceSchema,
+  recoveryInfoSchema,
+  symlinkTargetSchema,
+} from '@/shared/schemas'
+
+const symlinkSyncStatusSchema = z.enum([
+  'synced',
+  'local_update',
+  'remote_update',
+  'conflict',
+])
+
+const symlinkSyncActionSchema = z.enum([
+  'upload_local',
+  'apply_remote',
+  'merge_both',
+  'skip',
+])
+
+export type SymlinkSyncAction = z.infer<typeof symlinkSyncActionSchema>
+
+const symlinkSyncPlanSchema = z.object({
+  status: symlinkSyncStatusSchema,
+  local: z.array(symlinkTargetSchema),
+  remote: z.array(symlinkTargetSchema),
+  base: z.array(symlinkTargetSchema).nullable(),
+  added_locally: z.array(z.string()),
+  removed_locally: z.array(z.string()),
+  added_remotely: z.array(z.string()),
+  removed_remotely: z.array(z.string()),
+  needs_base_adoption: z.boolean(),
+})
+
+export type SymlinkSyncPlan = z.infer<typeof symlinkSyncPlanSchema>
 
 const syncStatusSchema = z.enum([
   'synced',
@@ -107,6 +141,7 @@ export const syncPlanSchema = z.object({
   base_removals: z.array(z.string()),
   will_create_commit: z.boolean(),
   commit_summary: commitSummarySchema,
+  symlink_plan: symlinkSyncPlanSchema,
 })
 
 export type SyncPlan = z.infer<typeof syncPlanSchema>
@@ -124,6 +159,7 @@ export const applySyncRequestSchema = z.object({
   selected_action_ids: z.array(z.string()),
   decisions: z.record(z.string(), syncDecisionSchema),
   delete_guard_ack: z.boolean(),
+  symlink_action: symlinkSyncActionSchema.optional(),
 })
 
 export type ApplySyncRequest = z.infer<typeof applySyncRequestSchema>

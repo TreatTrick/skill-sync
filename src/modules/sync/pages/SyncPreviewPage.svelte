@@ -3,7 +3,7 @@
   import { goto } from '$app/navigation'
   import { ArrowDownToLine, ArrowUpFromLine, Ban, Check, ChevronRight, Clock3, GitCommitHorizontal, Info, Laptop, RefreshCw, Trash2, TriangleAlert, Undo2, X } from '@lucide/svelte'
 
-  import { errorMessage, getAppState, openPath, scanSkills } from '@/shared/lib'
+  import { errorMessage, getAppState, getSymlinkOverview, openPath, scanSkills } from '@/shared/lib'
   import { t } from '@/shared/i18n'
   import type { RecoveryInfo, SyncProgressEvent } from '@/shared/schemas'
   import {
@@ -23,6 +23,7 @@
   import SyncApplyBar from '../components/SyncApplyBar.svelte'
   import SyncFilterBar from '../components/SyncFilterBar.svelte'
   import SyncSkillCard from '../components/SyncSkillCard.svelte'
+  import SymlinkSyncCard from '../components/SymlinkSyncCard.svelte'
   import {
     bulkConflictDecision,
     conflictDecisionOptions,
@@ -35,6 +36,7 @@
   } from '../lib/syncStatus'
   import type {
     ApplySyncRequest,
+    SymlinkSyncAction,
     SyncDecision,
     SyncPlan,
     SyncSkillEntry,
@@ -79,10 +81,16 @@
     queryFn: () => getSyncPlan(updateProgress),
     enabled: configured && pendingRecovery === null,
   }))
+  const symlinkOverview = createQuery(() => ({
+    queryKey: ['symlink-overview'],
+    queryFn: getSymlinkOverview,
+    enabled: configured && pendingRecovery === null,
+  }))
 
   let search = $state('')
   let statusFilter = $state<SyncStatusFilter>('pending')
   let selectedActionIds = $state<string[]>([])
+  let symlinkAction = $state<SymlinkSyncAction | undefined>(undefined)
   let deleteGuardAck = $state(false)
   let lastFingerprint = $state<string | null>(null)
   let defaultNextPlan = $state(false)
@@ -94,6 +102,30 @@
     recoveryOverride ?? appState.data?.pending_recovery ?? null,
   )
   const planData = $derived(plan.data)
+  const hasSymlinkChange = $derived(
+    (planData?.symlink_plan.status ?? 'synced') !== 'synced',
+  )
+  const symlinkAttentionCount = $derived(
+    (symlinkOverview.data?.links ?? []).filter(
+      (entry) => entry.state !== 'linked',
+    ).length,
+  )
+  const symlinkSelected = $derived(
+    symlinkAction === 'upload_local' ||
+      symlinkAction === 'apply_remote' ||
+      symlinkAction === 'merge_both',
+  )
+  const showSymlinkCard = $derived(
+    planData !== undefined &&
+      hasSymlinkChange &&
+      (statusFilter === 'pending' ||
+        (statusFilter === 'conflict' &&
+          planData.symlink_plan.status === 'conflict') ||
+        (statusFilter === 'up' &&
+          planData.symlink_plan.status === 'local_update') ||
+        (statusFilter === 'down' &&
+          planData.symlink_plan.status === 'remote_update')),
+  )
   const visibleEntries = $derived(
     planData?.entries.filter((entry) =>
       matchesEntry(entry, search, statusFilter) || (statusFilter === 'pending' && matchesEntry(entry, search, 'synced')),
@@ -152,16 +184,22 @@
   ] as const)
   const filterCounts = $derived<Record<SyncStatusFilter, number>>({
     pending:
-      planData?.entries.filter(
+      (planData?.entries.filter(
         (entry) => entry.status === 'conflict' || entry.status === 'local_deleted' || entry.status === 'remote_deleted' || entry.status === 'local_update' || entry.status === 'remote_update',
-      ).length ?? 0,
-    conflict: planData?.entries.filter((entry) => entry.status === 'conflict').length ?? 0,
+      ).length ?? 0) + (hasSymlinkChange ? 1 : 0),
+    conflict:
+      (planData?.entries.filter((entry) => entry.status === 'conflict').length ?? 0) +
+      (planData?.symlink_plan.status === 'conflict' ? 1 : 0),
     delete:
       planData?.entries.filter(
         (entry) => entry.status === 'local_deleted' || entry.status === 'remote_deleted',
       ).length ?? 0,
-    up: planData?.entries.filter((entry) => entry.status === 'local_update').length ?? 0,
-    down: planData?.entries.filter((entry) => entry.status === 'remote_update').length ?? 0,
+    up:
+      (planData?.entries.filter((entry) => entry.status === 'local_update').length ?? 0) +
+      (planData?.symlink_plan.status === 'local_update' ? 1 : 0),
+    down:
+      (planData?.entries.filter((entry) => entry.status === 'remote_update').length ?? 0) +
+      (planData?.symlink_plan.status === 'remote_update' ? 1 : 0),
     synced:
       planData?.entries.filter(
         (entry) => entry.status === 'synced' || entry.status === 'both_deleted',
@@ -171,11 +209,14 @@
     planData?.entries.filter((entry) => entry.status === 'blocked' || entry.status === 'unknown').length ?? 0,
   )
   const undecidedCount = $derived(
-    planData?.entries.filter((entry) =>
+    (planData?.entries.filter((entry) =>
       (entry.status === 'conflict' || isDeleteEntry(entry)) &&
       syncDecisions.decisions[entry.skill_id] === undefined &&
       !selectedActionIds.includes(entry.action_id),
-    ).length ?? 0,
+    ).length ?? 0) +
+      (planData?.symlink_plan.status === 'conflict' && symlinkAction === undefined
+        ? 1
+        : 0),
   )
   const selectedEntries = $derived(
     planData?.entries.filter((entry) =>
@@ -187,6 +228,7 @@
       selectedEntries,
       syncDecisions.decisions,
       planData?.entries.filter((entry) => entry.status === 'conflict') ?? [],
+      symlinkAction,
     ),
   )
   const showSyncedEntries = $derived(
@@ -194,7 +236,8 @@
   )
   const hasLocalStateUpdates = $derived(
     (planData?.base_adoptions.length ?? 0) > 0 ||
-      (planData?.base_removals.length ?? 0) > 0,
+      (planData?.base_removals.length ?? 0) > 0 ||
+      planData?.symlink_plan.needs_base_adoption === true,
   )
   const canApply = $derived(
     planData !== undefined &&
@@ -233,6 +276,12 @@
       )
       .map((entry) => entry.action_id)
 
+  const defaultSymlinkAction = (data: SyncPlan): SymlinkSyncAction | undefined => {
+    if (data.symlink_plan.status === 'local_update') return 'upload_local'
+    if (data.symlink_plan.status === 'remote_update') return 'apply_remote'
+    return undefined
+  }
+
   $effect(() => {
     const currentPlan = plan.data
     const fingerprint = currentPlan?.plan_fingerprint
@@ -240,6 +289,7 @@
     if (lastFingerprint === null) {
       lastFingerprint = fingerprint
       selectedActionIds = defaultSelectedActionIds(currentPlan)
+      symlinkAction = defaultSymlinkAction(currentPlan)
       return
     }
     if (fingerprint !== lastFingerprint) {
@@ -247,6 +297,7 @@
       selectedActionIds = defaultNextPlan
         ? defaultSelectedActionIds(currentPlan)
         : []
+      symlinkAction = defaultNextPlan ? defaultSymlinkAction(currentPlan) : undefined
       defaultNextPlan = false
       deleteGuardAck = false
       syncDecisions.clear()
@@ -261,6 +312,7 @@
 
   const clearInteractionState = (): void => {
     selectedActionIds = []
+    symlinkAction = undefined
     deleteGuardAck = false
     syncDecisions.clear()
   }
@@ -280,10 +332,18 @@
             }),
           )
         }
+        if (
+          response.result.warnings.some((warning) =>
+            warning.startsWith('symlink '),
+          )
+        ) {
+          toast.warning(t('sync.symlinks.warningHint'))
+        }
         recoveryOverride = null
         clearInteractionState()
         void queryClient.invalidateQueries({ queryKey: ['sync-plan'] })
         void queryClient.invalidateQueries({ queryKey: ['app-state'] })
+        void queryClient.invalidateQueries({ queryKey: ['symlink-overview'] })
         return
       }
       if (response.status === 'plan_changed') {
@@ -415,6 +475,7 @@
         .map((entry) => entry.action_id),
       decisions: { ...syncDecisions.decisions },
       delete_guard_ack: deleteGuardAck,
+      ...(symlinkAction !== undefined ? { symlink_action: symlinkAction } : {}),
     })
   }
 
@@ -424,6 +485,7 @@
     planNotice = ''
     void plan.refetch()
     void scan.refetch()
+    void symlinkOverview.refetch()
   }
 </script>
 
@@ -486,6 +548,15 @@
           <div class="callout danger"><TriangleAlert class="ic" /><div class="grow">{t('sync.loadError', { message: errorMessage(plan.error) })}</div></div>
         {:else}
           {#if planNotice}<div class="callout"><Info class="ic" /><div class="grow">{planNotice}</div><button aria-label={t('common.actions.close')} class="btn ghost sm icon" onclick={() => (planNotice = '')} type="button"><X class="ic" /></button></div>{/if}
+          {#if symlinkAttentionCount > 0}
+            <div class="callout">
+              <TriangleAlert class="ic" />
+              <div class="grow">{t('sync.symlinks.needsAttention', { count: symlinkAttentionCount })}</div>
+              <Button class="btn sm" onclick={() => void goto('/app/settings#settings-roots')} variant="outline">
+                {t('sync.symlinks.manageAction')}
+              </Button>
+            </div>
+          {/if}
           {#if planData?.delete_guard_tripped}
             <div class="callout"><TriangleAlert class="ic" /><div class="grow"><strong>{t('sync.deleteGuard.title')}</strong>{t('sync.deleteGuard.detail', { count: filterCounts.delete, limit: appState.data?.config.limits.max_auto_delete ?? 0 })}</div></div>
           {/if}
@@ -496,6 +567,13 @@
           <div class:busy={apply.isPending} class="groups">
             {#if filterCounts.pending === 0 && blockedCount === 0 && !search && statusFilter === 'pending'}
               <div class="hero-ok"><span class="badge"><Check class="ic lg" /></span><div><h2>{t('sync.allSyncedTitle', { count: filterCounts.synced })}</h2><p class="muted">{t('sync.allSyncedHint')}</p></div></div>
+            {/if}
+            {#if showSymlinkCard && planData}
+              <SymlinkSyncCard
+                action={symlinkAction}
+                onAction={(next) => (symlinkAction = next)}
+                plan={planData.symlink_plan}
+              />
             {/if}
             {#each entryGroups as group (group.id)}
               {@const isSynced = group.id === 'synced'}
@@ -549,13 +627,13 @@
                 {/if}
               {/if}
             {/each}
-            {#if visibleEntries.length === 0 && (search || statusFilter !== 'pending')}<div class="empty"><p>{t('sync.empty')}</p><Button class="btn sm" variant="outline" onclick={() => { search = ''; statusFilter = 'pending' }}>{t('sync.clearFilters')}</Button></div>{/if}
+            {#if visibleEntries.length === 0 && !showSymlinkCard && (search || statusFilter !== 'pending')}<div class="empty"><p>{t('sync.empty')}</p><Button class="btn sm" variant="outline" onclick={() => { search = ''; statusFilter = 'pending' }}>{t('sync.clearFilters')}</Button></div>{/if}
           </div>
         {/if}
       {/if}
     </div>
   </div>
-  {#if configured && !recovery && !appState.error && !plan.error && !recheckLoading && (filterCounts.pending > 0 || hasLocalStateUpdates || apply.isPending)}
-    <SyncApplyBar summary={selectionSummary} showCommitHint={planData !== undefined} {canApply} applyPending={apply.isPending} progress={syncProgress} phaseLabel={syncProgress ? progressPhaseLabel(syncProgress.phase) : t('sync.progress.working')} deleteGuardTripped={planData?.delete_guard_tripped ?? false} {deleteGuardAck} localStateUpdates={planData?.commit_summary.local_state_updates ?? 0} onDeleteGuardAck={(ack) => (deleteGuardAck = ack)} onApply={handleApply} />
+  {#if configured && !recovery && !appState.error && !plan.error && !recheckLoading && (filterCounts.pending > 0 || hasSymlinkChange || hasLocalStateUpdates || apply.isPending)}
+    <SyncApplyBar summary={selectionSummary} showCommitHint={planData !== undefined} {canApply} applyPending={apply.isPending} progress={syncProgress} phaseLabel={syncProgress ? progressPhaseLabel(syncProgress.phase) : t('sync.progress.working')} deleteGuardTripped={planData?.delete_guard_tripped ?? false} {deleteGuardAck} localStateUpdates={planData?.commit_summary.local_state_updates ?? 0} {symlinkSelected} onDeleteGuardAck={(ack) => (deleteGuardAck = ack)} onApply={handleApply} />
   {/if}
 </div>

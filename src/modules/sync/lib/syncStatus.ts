@@ -1,5 +1,6 @@
 import type {
   ConflictReason,
+  SymlinkSyncAction,
   SyncDecision,
   SyncSkillEntry,
   SyncStatus,
@@ -20,6 +21,7 @@ export const summarizeSyncSelection = (
   entries: SyncSkillEntry[],
   decisions: Record<string, SyncDecision>,
   conflicts: SyncSkillEntry[] = [],
+  symlinkAction?: SymlinkSyncAction,
 ) => {
   const selectedEntries = entries.filter((entry) => !decisions[entry.skill_id])
   const decisionValues = Object.values(decisions)
@@ -38,13 +40,20 @@ export const summarizeSyncSelection = (
     selectedEntries.filter((entry) => entry.status === 'remote_deleted')
       .length +
     decisionValues.filter((decision) => decision === 'accept_delete').length
-  const skipped = decisionValues.filter(
-    (decision) => decision === 'skip',
-  ).length
+  const symlinkSelected =
+    symlinkAction === 'upload_local' ||
+    symlinkAction === 'apply_remote' ||
+    symlinkAction === 'merge_both'
+      ? 1
+      : 0
+  const skipped =
+    decisionValues.filter((decision) => decision === 'skip').length +
+    (symlinkAction === 'skip' ? 1 : 0)
   const unresolvedConflicts = conflicts.filter(
     (entry) => decisions[entry.skill_id] === undefined,
   ).length
-  const selected = uploads + downloads + deleteRemote + deleteLocal
+  const selected =
+    uploads + downloads + deleteRemote + deleteLocal + symlinkSelected
 
   return {
     selected,
@@ -55,7 +64,11 @@ export const summarizeSyncSelection = (
     skipped,
     unresolvedConflicts,
     hasDelete: deleteRemote > 0 || deleteLocal > 0,
-    willCreateCommit: uploads > 0 || deleteRemote > 0,
+    willCreateCommit:
+      uploads > 0 ||
+      deleteRemote > 0 ||
+      symlinkAction === 'upload_local' ||
+      symlinkAction === 'merge_both',
   }
 }
 

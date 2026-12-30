@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{AppError, Result};
+use crate::symlink::SymlinkTarget;
 use crate::vault_binding::VaultBindingStore;
 
 const CONFIG_VERSION: u32 = 2;
@@ -19,6 +20,8 @@ pub(crate) struct AppConfig {
     pub version: u32,
     #[serde(default = "default_ignore")]
     pub ignore: Vec<String>,
+    #[serde(default)]
+    pub symlinks: Vec<SymlinkTarget>,
     #[serde(default)]
     pub remote: Option<RemoteConfig>,
     #[serde(default)]
@@ -37,6 +40,7 @@ fn default_ignore() -> Vec<String> {
         "**/node_modules/**".into(),
         "**/.env".into(),
         "**/.DS_Store".into(),
+        "**/.system/**".into(),
         "**/cache/**".into(),
         "**/.cache/**".into(),
         "**/tmp/**".into(),
@@ -134,6 +138,7 @@ impl AppConfig {
         Self {
             version: CONFIG_VERSION,
             ignore: default_ignore(),
+            symlinks: Vec::new(),
             remote: None,
             limits: LimitsConfig::default(),
             device_id: default_device_id(),
@@ -148,13 +153,9 @@ impl AppConfig {
         Self::config_dir().map(|d| d.join(CONFIG_FILE_NAME))
     }
 
-    pub(crate) fn load() -> Result<Self> {
-        let path = Self::config_path()
-            .ok_or_else(|| AppError::Config("cannot determine config dir".into()))?;
-        let dir = path
-            .parent()
-            .ok_or_else(|| AppError::Config("config path has no parent".into()))?;
+    pub(crate) fn load_from(dir: &std::path::Path) -> Result<Self> {
         VaultBindingStore::recover_if_needed(dir)?;
+        let path = dir.join(CONFIG_FILE_NAME);
         if !path.exists() {
             return Ok(Self::default_config());
         }
@@ -162,14 +163,23 @@ impl AppConfig {
         Self::from_yaml(&text)
     }
 
+    pub(crate) fn load() -> Result<Self> {
+        let dir = Self::config_dir()
+            .ok_or_else(|| AppError::Config("cannot determine config dir".into()))?;
+        Self::load_from(&dir)
+    }
+
+    pub(crate) fn save_to(&self, dir: &std::path::Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(CONFIG_FILE_NAME);
+        let text = serde_yaml::to_string(self)?;
+        durable_replace(&path, text.as_bytes())
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
         let dir = Self::config_dir()
             .ok_or_else(|| AppError::Config("cannot determine config dir".into()))?;
-        fs::create_dir_all(&dir)?;
-        let path = Self::config_path()
-            .ok_or_else(|| AppError::Config("cannot determine config dir".into()))?;
-        let text = serde_yaml::to_string(self)?;
-        durable_replace(&path, text.as_bytes())
+        self.save_to(&dir)
     }
 
     pub(crate) fn is_configured(&self) -> bool {

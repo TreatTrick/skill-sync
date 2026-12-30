@@ -208,12 +208,12 @@ mod tests {
         let blob_path = format!("blobs/sha256/{}.skill.zip", &hash["sha256:".len()..]);
         let mut next_manifest = VaultManifest::empty(device_id);
         next_manifest.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             VaultSkill {
-                id: "codex:demo".into(),
+                id: "agents:demo".into(),
                 name: "demo".into(),
                 description: "d".into(),
-                namespace: SkillNamespace::Codex,
+                namespace: SkillNamespace::Agents,
                 folder_name: "demo".into(),
                 hash: hash.clone(),
                 blob: blob_path.clone(),

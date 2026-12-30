@@ -45,4 +45,19 @@ assert.equal(
   summarizeSyncSelection([], { download: 'use_remote' }).willCreateCommit,
   false,
 )
+assert.equal(
+  summarizeSyncSelection([], {}, [], 'upload_local').willCreateCommit,
+  true,
+)
+assert.equal(summarizeSyncSelection([], {}, [], 'upload_local').selected, 1)
+assert.equal(
+  summarizeSyncSelection([], {}, [], 'apply_remote').willCreateCommit,
+  false,
+)
+assert.equal(summarizeSyncSelection([], {}, [], 'apply_remote').selected, 1)
+assert.equal(
+  summarizeSyncSelection([], {}, [], 'merge_both').willCreateCommit,
+  true,
+)
+assert.equal(summarizeSyncSelection([], {}, [], 'skip').skipped, 1)
 console.log('Sync selection checks passed.')

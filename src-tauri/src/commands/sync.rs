@@ -82,11 +82,13 @@ pub(crate) async fn save_config(state: State<'_, AppRuntime>, config: AppConfig)
     log_command_result("save_config", save_config_impl(&state, config).await)
 }
 
-pub(crate) async fn save_config_impl(runtime: &AppRuntime, config: AppConfig) -> Result<()> {
+pub(crate) async fn save_config_impl(runtime: &AppRuntime, mut config: AppConfig) -> Result<()> {
     let _gate = runtime.gate.inner.write().await;
     ensure_no_pending_recovery().await?;
     let current = load_config().await?;
     current.validate_save_candidate(&config)?;
+    // symlinks 由专用命令管理，避免设置页自动保存覆盖最新软链接配置。
+    config.symlinks = current.symlinks;
     run_blocking(move || config.save()).await?;
     Ok(())
 }
@@ -434,6 +436,7 @@ mod tests {
             selected_action_ids: Vec::new(),
             decisions: std::collections::HashMap::new(),
             delete_guard_ack: false,
+            symlink_action: None,
         };
         assert_send(get_sync_plan_impl(&runtime));
         assert_send(apply_sync_plan_impl(&runtime, request));
@@ -629,7 +632,7 @@ mod tests {
                 base_hash: "sha256:h".into(),
                 last_remote_hash: "sha256:h".into(),
                 last_synced_at: String::new(),
-                namespace: SkillNamespace::Codex,
+                namespace: SkillNamespace::Agents,
                 relative_dir: "demo".into(),
             },
         );

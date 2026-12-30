@@ -336,15 +336,15 @@ mod tests {
             )
             .unwrap();
         }
-        // codex `.system` 与无 SKILL.md 的 `aggregate` 应被跳过；项目级目录不在固定 root 下。
-        let codex_root = ns_root(home.path(), SkillNamespace::Codex);
-        fs::create_dir_all(codex_root.join(".system")).unwrap();
+        // `~/.agents/skills/.system` 与无 SKILL.md 的 `aggregate` 应被跳过；项目级目录不在固定 root 下。
+        let agents_root = ns_root(home.path(), SkillNamespace::Agents);
+        fs::create_dir_all(agents_root.join(".system")).unwrap();
         fs::write(
-            codex_root.join(".system/SKILL.md"),
+            agents_root.join(".system/SKILL.md"),
             "---\nname: sys\ndescription: d\n---\n",
         )
         .unwrap();
-        fs::create_dir_all(codex_root.join("aggregate")).unwrap();
+        fs::create_dir_all(agents_root.join("aggregate")).unwrap();
         fs::create_dir_all(home.path().join("project/skills/x")).unwrap();
         fs::write(
             home.path().join("project/skills/x/SKILL.md"),
@@ -355,13 +355,10 @@ mod tests {
     }
 
     #[test]
-    fn scanner_excludes_project_roots_codex_system_and_non_skills() {
+    fn scanner_excludes_project_roots_system_and_non_skills() {
         let home = fixed_root_fixture();
         let result = scan_fixed_roots(home.path()).unwrap();
-        assert_eq!(
-            result.skill_ids(),
-            ["agents:valid", "codex:valid", "claude-code:valid"]
-        );
+        assert_eq!(result.skill_ids(), ["agents:valid"]);
         assert!(!result
             .paths()
             .any(|p| p.contains("project") || p.contains(".system") || p.contains("aggregate")));
@@ -431,19 +428,5 @@ mod tests {
         assert_eq!(folder_collision.collision_key, "pónytail");
         assert_eq!(folder_collision.skill_ids.len(), 2);
         assert_eq!(folder_collision.paths.len(), 2);
-    }
-
-    #[test]
-    fn same_name_in_different_namespaces_is_not_a_collision() {
-        let home = tempdir().unwrap();
-        for root in fixed_skill_roots(home.path()) {
-            make_skill_named(&root.path, "shared", "shared", "d");
-        }
-        let result = scan_fixed_roots(home.path()).unwrap();
-        assert!(result.collisions.is_empty());
-        assert_eq!(
-            result.skill_ids(),
-            ["agents:shared", "codex:shared", "claude-code:shared"]
-        );
     }
 }

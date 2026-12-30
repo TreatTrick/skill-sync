@@ -4,10 +4,11 @@ use std::path::Path;
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::errors::{AppError, Result};
 use crate::skill::SkillNamespace;
+use crate::symlink::SymlinkTarget;
 
 const STATE_FILE_NAME: &str = "sync_state.json";
 #[cfg(test)]
@@ -36,11 +37,49 @@ pub(crate) struct SkillSyncState {
     pub relative_dir: String,
 }
 
-/// 本机 `sync_state.json` 状态：远端 identity + 每个 skill 的 base 协调信息。
+/// 本机 `sync_state.json` 状态：远端 identity + 每个 skill 的 base 协调信息 + 软链接配置基线。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SyncState {
     pub remote: RemoteIdentity,
+    #[serde(default, deserialize_with = "deserialize_skills_compat")]
     pub skills: BTreeMap<String, SkillSyncState>,
+    #[serde(default)]
+    pub symlinks_base: Option<Vec<SymlinkTarget>>,
+}
+
+/// 兼容升级前旧 `sync_state.json` 中残留的 `codex` / `claude-code` 条目，加载时安全跳过。
+fn deserialize_skills_compat<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, SkillSyncState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct RawSkillSyncState {
+        base_hash: String,
+        last_remote_hash: String,
+        last_synced_at: String,
+        namespace: String,
+        relative_dir: String,
+    }
+
+    let raw = BTreeMap::<String, RawSkillSyncState>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (id, entry) in raw {
+        if entry.namespace == "agents" {
+            out.insert(
+                id,
+                SkillSyncState {
+                    base_hash: entry.base_hash,
+                    last_remote_hash: entry.last_remote_hash,
+                    last_synced_at: entry.last_synced_at,
+                    namespace: SkillNamespace::Agents,
+                    relative_dir: entry.relative_dir,
+                },
+            );
+        }
+    }
+    Ok(out)
 }
 
 impl SyncState {
@@ -48,6 +87,7 @@ impl SyncState {
         Self {
             remote,
             skills: BTreeMap::new(),
+            symlinks_base: None,
         }
     }
 
@@ -156,7 +196,7 @@ mod tests {
             base_hash: HASH_A.into(),
             last_remote_hash: HASH_A.into(),
             last_synced_at: "2026-07-07T13:00:00Z".into(),
-            namespace: SkillNamespace::Codex,
+            namespace: SkillNamespace::Agents,
             relative_dir: "ponytail".into(),
         }
     }
@@ -165,7 +205,7 @@ mod tests {
         let mut state = SyncState::empty(remote);
         state
             .skills
-            .insert("codex:ponytail".into(), tracked_skill());
+            .insert("agents:ponytail".into(), tracked_skill());
         state.save_to(dir).unwrap();
     }
 
@@ -182,16 +222,61 @@ mod tests {
         let mut state = SyncState::empty(remote_identity(123456, 987654, "main"));
         state
             .skills
-            .insert("codex:ponytail".into(), tracked_skill());
+            .insert("agents:ponytail".into(), tracked_skill());
+        state.symlinks_base = Some(vec![SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: Some("Claude".into()),
+        }]);
         state.save_to(dir.path()).unwrap();
         let back = SyncState::load_from(dir.path()).unwrap();
-        assert_eq!(back.skills["codex:ponytail"].base_hash, HASH_A);
+        assert_eq!(back.skills["agents:ponytail"].base_hash, HASH_A);
         assert_eq!(back.remote, state.remote);
         assert_eq!(
-            back.skills["codex:ponytail"].namespace,
-            SkillNamespace::Codex
+            back.skills["agents:ponytail"].namespace,
+            SkillNamespace::Agents
         );
-        assert_eq!(back.skills["codex:ponytail"].relative_dir, "ponytail");
+        assert_eq!(back.skills["agents:ponytail"].relative_dir, "ponytail");
+        assert_eq!(back.symlinks_base.unwrap()[0].path, "~/.claude/skills");
+    }
+
+    #[test]
+    fn sync_state_skips_legacy_codex_and_claude_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({
+            "remote": remote_identity(1, 10, "main"),
+            "skills": {
+                "agents:keep": {
+                    "base_hash": HASH_A,
+                    "last_remote_hash": HASH_A,
+                    "last_synced_at": "2026-07-07T13:00:00Z",
+                    "namespace": "agents",
+                    "relative_dir": "keep"
+                },
+                "codex:drop": {
+                    "base_hash": HASH_A,
+                    "last_remote_hash": HASH_A,
+                    "last_synced_at": "2026-07-07T13:00:00Z",
+                    "namespace": "codex",
+                    "relative_dir": "drop"
+                },
+                "claude-code:drop": {
+                    "base_hash": HASH_A,
+                    "last_remote_hash": HASH_A,
+                    "last_synced_at": "2026-07-07T13:00:00Z",
+                    "namespace": "claude-code",
+                    "relative_dir": "drop"
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join(STATE_FILE_NAME),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let back = SyncState::load_from(dir.path()).unwrap();
+        assert_eq!(back.skills.len(), 1);
+        assert!(back.skills.contains_key("agents:keep"));
+        assert!(back.symlinks_base.is_none());
     }
 
     #[test]
@@ -223,9 +308,9 @@ mod tests {
         let mut state = SyncState::empty(remote_identity(1, 10, "main"));
         state
             .skills
-            .insert("codex:ponytail".into(), tracked_skill());
-        assert!(state.skills.contains_key("codex:ponytail"));
-        state.remove_skill("codex:ponytail");
-        assert!(!state.skills.contains_key("codex:ponytail"));
+            .insert("agents:ponytail".into(), tracked_skill());
+        assert!(state.skills.contains_key("agents:ponytail"));
+        state.remove_skill("agents:ponytail");
+        assert!(!state.skills.contains_key("agents:ponytail"));
     }
 }

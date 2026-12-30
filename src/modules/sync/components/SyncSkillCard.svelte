@@ -38,7 +38,7 @@
       : entry.status === 'remote_update' ? t(entry.local_hash ? 'sync.remoteChanged' : 'sync.noLocalYet')
       : '',
   )
-  const namespaceLabels = { agents: 'sync.namespace.agents', codex: 'sync.namespace.codex', 'claude-code': 'sync.namespace.claudeCode' } as const
+  const namespaceLabels = { agents: 'sync.namespace.agents' } as const
   const hashState = (hash: string | null, baseline = false) => {
     if (baseline) return { tone: hash ? 'same' : 'none', label: t(hash ? 'sync.hashBaseline' : 'sync.neverSynced') }
     if (!hash) return { tone: entry.base_hash ? 'gone' : 'none', label: t(entry.base_hash ? 'sync.hashDeleted' : 'sync.noHash') }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDownToLine, ArrowUpFromLine, GitCommitHorizontal, Trash2, TriangleAlert } from '@lucide/svelte'
+  import { ArrowDownToLine, ArrowUpFromLine, GitCommitHorizontal, Link2, Trash2, TriangleAlert } from '@lucide/svelte'
 
   import { t } from '@/shared/i18n'
   import type { SyncProgressEvent } from '@/shared/schemas'
@@ -18,6 +18,7 @@
     deleteGuardTripped: boolean
     deleteGuardAck: boolean
     localStateUpdates: number
+    symlinkSelected?: boolean
     onDeleteGuardAck: (ack: boolean) => void
     onApply: () => void
   }
@@ -32,6 +33,7 @@
     deleteGuardTripped,
     deleteGuardAck,
     localStateUpdates,
+    symlinkSelected = false,
     onDeleteGuardAck,
     onApply,
   }: Props = $props()
@@ -57,6 +59,7 @@
         {#if summary.downloads > 0}<span class="pill down"><ArrowDownToLine class="size-3.5" />{t('sync.commitSummaryDownloads')} {summary.downloads}</span>{/if}
         {#if summary.deleteRemote > 0}<span class="pill del"><Trash2 class="size-3.5" />{t('sync.commitSummaryDeleteRemote')} {summary.deleteRemote}</span>{/if}
         {#if summary.deleteLocal > 0}<span class="pill del"><Trash2 class="size-3.5" />{t('sync.commitSummaryDeleteLocal')} {summary.deleteLocal}</span>{/if}
+        {#if symlinkSelected}<span class="pill up"><Link2 class="size-3.5" />{t('sync.symlinks.summaryLabel')}</span>{/if}
       </div>
       <div class="l2">
         {#if showCommitHint}

@@ -4,22 +4,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{AppError, Result};
 
-/// 三个固定用户级 skill namespace，供 vault manifest / sync_state / scanner / SyncPlan 共用。
-/// serde 值为 `agents` / `codex` / `claude-code`。
+/// 单一全局 skill namespace：`agents`（`~/.agents/skills`）。
+/// 其他工具目录通过整目录软链接指向 `~/.agents/skills`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum SkillNamespace {
     Agents,
-    Codex,
-    ClaudeCode,
 }
 
 /// namespace 的 canonical 字符串值，用于 skill id 前缀与序列化。
 pub(crate) fn namespace_value(namespace: SkillNamespace) -> &'static str {
     match namespace {
         SkillNamespace::Agents => "agents",
-        SkillNamespace::Codex => "codex",
-        SkillNamespace::ClaudeCode => "claude-code",
     }
 }
 
@@ -110,31 +106,25 @@ pub(crate) fn skill_id_from_metadata(
     Ok(format!("{}:{}", namespace_value(namespace), normalized))
 }
 
-/// 一个固定 namespace root：`~/.agents/skills` / `~/.codex/skills` / `~/.claude/skills`。
+/// 唯一全局 skill root：`~/.agents/skills`。
 #[derive(Debug, Clone)]
 pub(crate) struct FixedSkillRoot {
     pub namespace: SkillNamespace,
     pub path: PathBuf,
 }
 
-/// 返回三个固定用户级 skill root，严格映射 `agents -> ~/.agents/skills`、
-/// `codex -> ~/.codex/skills`、`claude-code -> ~/.claude/skills`。
-/// 不接收 AppConfig，只扫描固定用户级 root，不扫描项目级目录。
-pub(crate) fn fixed_skill_roots(home: &Path) -> [FixedSkillRoot; 3] {
-    [
-        FixedSkillRoot {
-            namespace: SkillNamespace::Agents,
-            path: home.join(".agents").join("skills"),
-        },
-        FixedSkillRoot {
-            namespace: SkillNamespace::Codex,
-            path: home.join(".codex").join("skills"),
-        },
-        FixedSkillRoot {
-            namespace: SkillNamespace::ClaudeCode,
-            path: home.join(".claude").join("skills"),
-        },
-    ]
+/// 返回唯一全局 canonical skill root 路径：`~/.agents/skills`。
+pub(crate) fn canonical_skill_root(home: &Path) -> PathBuf {
+    home.join(".agents").join("skills")
+}
+
+/// 返回唯一全局 skill root（`agents -> ~/.agents/skills`）。
+/// 不接收 AppConfig，只扫描全局共享目录。
+pub(crate) fn fixed_skill_roots(home: &Path) -> [FixedSkillRoot; 1] {
+    [FixedSkillRoot {
+        namespace: SkillNamespace::Agents,
+        path: canonical_skill_root(home),
+    }]
 }
 
 /// Parse a `SKILL.md` file's YAML front matter. Requires `name` and `description`.
@@ -217,12 +207,8 @@ mod tests {
             "agents:pony-tail"
         );
         assert_eq!(
-            skill_id(SkillNamespace::Codex, "Pony Tail"),
-            "codex:pony-tail"
-        );
-        assert_eq!(
-            skill_id(SkillNamespace::ClaudeCode, "review_bot"),
-            "claude-code:review-bot"
+            skill_id(SkillNamespace::Agents, "review_bot"),
+            "agents:review-bot"
         );
     }
 
@@ -251,7 +237,7 @@ mod tests {
         assert_eq!(normalize_skill_name("  "), "");
     }
 
-    fn root_pairs(roots: [FixedSkillRoot; 3]) -> [(SkillNamespace, String); 3] {
+    fn root_pairs(roots: [FixedSkillRoot; 1]) -> [(SkillNamespace, String); 1] {
         roots.map(|r| {
             let name = r
                 .path
@@ -275,11 +261,11 @@ mod tests {
         let roots = fixed_skill_roots(Path::new("/home/test"));
         assert_eq!(
             root_pairs(roots),
-            [
-                (SkillNamespace::Agents, ".agents/skills".into()),
-                (SkillNamespace::Codex, ".codex/skills".into()),
-                (SkillNamespace::ClaudeCode, ".claude/skills".into()),
-            ]
+            [(SkillNamespace::Agents, ".agents/skills".into())]
+        );
+        assert_eq!(
+            canonical_skill_root(Path::new("/home/test")),
+            PathBuf::from("/home/test/.agents/skills")
         );
     }
 }

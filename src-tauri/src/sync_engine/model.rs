@@ -5,6 +5,58 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::skill::SkillNamespace;
+use crate::symlink::SymlinkTarget;
+
+/// 软链接配置的同步状态。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SymlinkSyncStatus {
+    Synced,
+    LocalUpdate,
+    RemoteUpdate,
+    Conflict,
+}
+
+/// 用户对软链接配置变更的同步动作。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SymlinkSyncAction {
+    UploadLocal,
+    ApplyRemote,
+    MergeBoth,
+    Skip,
+}
+
+/// 软链接配置的三方比对计划。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SymlinkSyncPlan {
+    pub status: SymlinkSyncStatus,
+    pub local: Vec<SymlinkTarget>,
+    pub remote: Vec<SymlinkTarget>,
+    pub base: Option<Vec<SymlinkTarget>>,
+    pub added_locally: Vec<String>,
+    pub removed_locally: Vec<String>,
+    pub added_remotely: Vec<String>,
+    pub removed_remotely: Vec<String>,
+    pub needs_base_adoption: bool,
+}
+
+impl SymlinkSyncPlan {
+    #[cfg(test)]
+    pub(crate) fn synced_empty() -> Self {
+        Self {
+            status: SymlinkSyncStatus::Synced,
+            local: Vec::new(),
+            remote: Vec::new(),
+            base: Some(Vec::new()),
+            added_locally: Vec::new(),
+            removed_locally: Vec::new(),
+            added_remotely: Vec::new(),
+            removed_remotely: Vec::new(),
+            needs_base_adoption: false,
+        }
+    }
+}
 
 /// 单个 skill 在三方比较后的同步状态（13 行真值表 + blocked/unknown）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +194,7 @@ pub(crate) struct SyncPlan {
     pub base_removals: Vec<String>,
     pub will_create_commit: bool,
     pub commit_summary: CommitSummary,
+    pub symlink_plan: SymlinkSyncPlan,
 }
 
 /// apply 请求：携带预览时的 expected_remote_commit + plan_fingerprint + 用户选择。
@@ -153,6 +206,8 @@ pub(crate) struct ApplySyncRequest {
     pub selected_action_ids: Vec<String>,
     pub decisions: HashMap<String, SyncDecision>,
     pub delete_guard_ack: bool,
+    #[serde(default)]
+    pub symlink_action: Option<SymlinkSyncAction>,
 }
 
 /// PlanChanged 的原因：远端 commit 变化，或 commit 不变但计划内容变化。
@@ -264,6 +319,7 @@ mod tests {
             base_removals: vec![],
             will_create_commit: false,
             commit_summary: CommitSummary::default(),
+            symlink_plan: SymlinkSyncPlan::synced_empty(),
         }
     }
 

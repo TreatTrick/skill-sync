@@ -32,6 +32,7 @@ use crate::sync_state::{RemoteIdentity, SyncState};
 use crate::vault_binding::VaultBindingStore;
 
 pub(crate) mod github;
+pub(crate) mod symlinks;
 pub(crate) mod sync;
 pub(crate) mod system;
 
@@ -360,6 +361,7 @@ mod tests {
                 delete_local: 0,
                 local_state_updates: 0,
             },
+            symlink_plan: crate::sync_engine::model::SymlinkSyncPlan::synced_empty(),
         }
     }
 
@@ -418,6 +420,7 @@ mod tests {
                 SyncDecision::KeepLocal,
             )]),
             delete_guard_ack: true,
+            symlink_action: None,
         };
         let encoded = serde_json::to_vec(&request).unwrap();
         let decoded: ApplySyncRequest = serde_json::from_slice(&encoded).unwrap();

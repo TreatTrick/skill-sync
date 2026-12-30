@@ -1,8 +1,77 @@
 import { z } from 'zod'
 
-// Skill namespace shared by scan results and sync plan entries. Backend adds a
-// namespace by extending this enum; both sides must stay in sync.
-export const namespaceSchema = z.enum(['agents', 'codex', 'claude-code'])
+// Skill namespace shared by scan results and sync plan entries.
+// Skills are stored once under ~/.agents/skills; other tools link to it via directory symlinks.
+export const namespaceSchema = z.enum(['agents'])
+
+export const symlinkTargetSchema = z.object({
+  path: z.string(),
+  label: z.string().nullable().optional(),
+})
+
+const symlinkLinkStateSchema = z.enum([
+  'linked',
+  'missing',
+  'wrong_target',
+  'directory_exists',
+  'file_conflict',
+  'invalid',
+])
+
+export type MergeConflictPolicy =
+  'skip_existing' | 'overwrite_target' | 'abort_on_conflict'
+
+const symlinkEntryStatusSchema = z.object({
+  path: z.string(),
+  label: z.string().nullable(),
+  resolved_path: z.string(),
+  state: symlinkLinkStateSchema,
+  current_target: z.string().nullable(),
+  existing_skill_count: z.number().int().nonnegative(),
+  conflict_skill_names: z.array(z.string()),
+  error: z.string().nullable(),
+})
+
+export type SymlinkEntryStatus = z.infer<typeof symlinkEntryStatusSchema>
+
+export const symlinkOverviewSchema = z.object({
+  canonical_root: z.string(),
+  canonical_root_exists: z.boolean(),
+  canonical_root_readable: z.boolean(),
+  links: z.array(symlinkEntryStatusSchema),
+})
+
+export type SymlinkOverview = z.infer<typeof symlinkOverviewSchema>
+
+const applySymlinkResultSchema = z.object({
+  path: z.string(),
+  resolved_path: z.string(),
+  state: symlinkLinkStateSchema,
+  migrated_skills: z.array(z.string()),
+  skipped_skills: z.array(z.string()),
+  backup_path: z.string().nullable(),
+  message: z.string().nullable(),
+})
+
+export type ApplySymlinkResult = z.infer<typeof applySymlinkResultSchema>
+
+export const symlinkMutationResponseSchema = z.object({
+  overview: symlinkOverviewSchema,
+  apply_result: applySymlinkResultSchema.nullable(),
+})
+
+export type SymlinkMutationResponse = z.infer<
+  typeof symlinkMutationResponseSchema
+>
+
+export const symlinkBatchApplyResponseSchema = z.object({
+  overview: symlinkOverviewSchema,
+  results: z.array(applySymlinkResultSchema),
+})
+
+export type SymlinkBatchApplyResponse = z.infer<
+  typeof symlinkBatchApplyResponseSchema
+>
 
 const githubVaultStatusSchema = z.enum([
   'app_not_installed',
@@ -72,6 +141,7 @@ const limitsConfigSchema = z
 export const appConfigSchema = z.object({
   version: z.number().int(),
   ignore: z.array(z.string()),
+  symlinks: z.array(symlinkTargetSchema).default([]),
   remote: remoteConfigSchema.nullable(),
   limits: limitsConfigSchema,
   device_id: z.string(),

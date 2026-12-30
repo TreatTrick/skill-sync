@@ -21,6 +21,7 @@ mod progress;
 mod remote_store;
 mod skill;
 mod skill_cache;
+mod symlink;
 mod sync_engine;
 mod sync_state;
 mod vault_binding;
@@ -79,6 +80,12 @@ pub fn run() {
             commands::sync::clear_skill_pack_cache,
             commands::sync::establish_baseline,
             commands::sync::resume_sync_recovery,
+            commands::symlinks::get_symlink_overview,
+            commands::symlinks::add_symlink_target,
+            commands::symlinks::apply_symlink_target,
+            commands::symlinks::apply_all_symlinks,
+            commands::symlinks::remove_symlink_target,
+            commands::symlinks::pick_symlink_directory,
             commands::system::open_path,
             commands::github::start_github_device_flow,
             commands::github::poll_github_device_flow,

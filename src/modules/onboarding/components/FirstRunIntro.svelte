@@ -10,7 +10,7 @@
     <h1>{t('onboarding.intro.title')}</h1>
     <p class="lede">{t('onboarding.intro.description')}</p>
     <div class="flow">
-      <div class="node"><b><Laptop class="ic" />{t('onboarding.intro.thisComputer')}</b><small>~/.claude/skills<br />~/.codex/skills<br />~/.agents/skills</small></div>
+      <div class="node"><b><Laptop class="ic" />{t('onboarding.intro.thisComputer')}</b><small>~/.agents/skills<br />~/.claude/skills →<br />~/.codex/skills →</small></div>
       <div class="arr"><ArrowLeftRight class="ic lg" /></div>
       <div class="node v"><b><GithubMark />{t('onboarding.intro.vaultTitle')}</b><small>{t('onboarding.intro.privateHint')}<br />manifest.json + blobs/</small></div>
       <div class="arr"><ArrowLeftRight class="ic lg" /></div>

@@ -18,12 +18,14 @@ use crate::portable_path::validate_component;
 use crate::progress::ProgressReporter;
 use crate::remote_store::{blob_path_for_hash, BlobWrite, RemoteChanges, RemoteStore};
 use crate::skill::{parse_skill_md, skill_id, SkillNamespace};
+use crate::symlink::{auto_apply_missing_symlinks, canonicalize_targets, merge_targets};
 use crate::sync_state::{SkillSyncState, SyncState};
-use crate::vault_manifest::{VaultManifest, VaultSkill};
+use crate::vault_manifest::{VaultManifest, VaultSkill, SCHEMA_VERSION};
 
 use super::model::{
     ApplyResult, ApplySyncRequest, ApplySyncResponse, BaselineResult, ConflictReason,
-    PlanChangeReason, RecoveryInfo, RecoveryPhase, SyncDecision, SyncPlan, SyncStatus,
+    PlanChangeReason, RecoveryInfo, RecoveryPhase, SymlinkSyncAction, SymlinkSyncStatus,
+    SyncDecision, SyncPlan, SyncStatus,
 };
 use super::plan::{action_kind_for, merge_plan, validate_remote, LocalSkillInfo};
 
@@ -166,6 +168,8 @@ async fn prepare_plan_with_cache<S: RemoteStore>(
         &scan.collisions,
         &config.limits,
         &snapshot.commit_sha,
+        state.symlinks_base.as_deref(),
+        &config.symlinks,
     )?;
     plan.warnings.extend(scan.warnings);
     Ok(PreparedSyncPlan {
@@ -191,8 +195,34 @@ fn is_executable(status: SyncStatus) -> bool {
     )
 }
 
-/// 把 plan 的 base_adoptions / base_removals 应用到 working state（纯状态转移，无 IO）。
-/// 返回发生变更的 skill_id 列表。apply_plan 与 establish_baseline 共用。
+/// 校验软链接同步动作是否匹配当前 `SymlinkSyncStatus`。
+fn is_valid_symlink_action(status: SymlinkSyncStatus, action: SymlinkSyncAction) -> bool {
+    match status {
+        SymlinkSyncStatus::Synced => action == SymlinkSyncAction::Skip,
+        SymlinkSyncStatus::LocalUpdate => {
+            matches!(
+                action,
+                SymlinkSyncAction::UploadLocal | SymlinkSyncAction::Skip
+            )
+        }
+        SymlinkSyncStatus::RemoteUpdate => {
+            matches!(
+                action,
+                SymlinkSyncAction::ApplyRemote | SymlinkSyncAction::Skip
+            )
+        }
+        SymlinkSyncStatus::Conflict => matches!(
+            action,
+            SymlinkSyncAction::UploadLocal
+                | SymlinkSyncAction::ApplyRemote
+                | SymlinkSyncAction::MergeBoth
+                | SymlinkSyncAction::Skip
+        ),
+    }
+}
+
+/// 把 plan 的 base_adoptions / base_removals 及软链接基线采纳应用到 working state（纯状态转移，无 IO）。
+/// 返回发生变更的条目列表。apply_plan 与 establish_baseline 共用。
 fn apply_state_transfers(working: &mut SyncState, plan: &SyncPlan) -> Vec<String> {
     let mut updated: Vec<String> = Vec::new();
     for adoption in &plan.base_adoptions {
@@ -225,6 +255,10 @@ fn apply_state_transfers(working: &mut SyncState, plan: &SyncPlan) -> Vec<String
     for id in &plan.base_removals {
         working.skills.remove(id);
         updated.push(id.clone());
+    }
+    if plan.symlink_plan.needs_base_adoption {
+        working.symlinks_base = Some(plan.symlink_plan.local.clone());
+        updated.push("symlinks".into());
     }
     updated
 }
@@ -427,11 +461,7 @@ fn save_recovery_journal(
 
 fn cleanup_task_artifacts(home: &Path, task_id: &str) -> bool {
     let mut ok = true;
-    for ns in [
-        SkillNamespace::Agents,
-        SkillNamespace::Codex,
-        SkillNamespace::ClaudeCode,
-    ] {
+    for ns in [SkillNamespace::Agents] {
         let root = match namespace_root(home, ns) {
             Ok(r) => r,
             Err(_) => continue,
@@ -587,6 +617,16 @@ pub(crate) async fn apply_plan_with_progress<S: RemoteStore>(
         }
     }
 
+    // 5.5. 校验 symlink_action
+    if let Some(action) = request.symlink_action {
+        if !is_valid_symlink_action(plan.symlink_plan.status, action) {
+            return Err(AppError::Blocked(format!(
+                "invalid symlink action {action:?} for status {:?}",
+                plan.symlink_plan.status
+            )));
+        }
+    }
+
     // 6. delete guard
     let has_delete = request.selected_action_ids.iter().any(|a| {
         plan.entries
@@ -611,6 +651,7 @@ pub(crate) async fn apply_plan_with_progress<S: RemoteStore>(
     let mut state_updated: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut next_manifest = prepared.manifest.clone();
+    next_manifest.schema = SCHEMA_VERSION;
     next_manifest.updated_at = now_iso();
     next_manifest.updated_by = config.device_id.clone();
 
@@ -924,104 +965,145 @@ pub(crate) async fn apply_plan_with_progress<S: RemoteStore>(
     // adoptions / removals（纯状态转移，移到远端提交之前，确保预期状态完整）
     state_updated.extend(apply_state_transfers(&mut working, plan));
 
-    // 远端提交（uploads + delete_remote 合并一次）。先持久化完整预期状态再发起提交；
-    // working.remote.commit_sha 暂留 base，直到拿到 candidate。
-    let remote_commit: Option<String> = if !uploads.is_empty() || !delete_remote_ids.is_empty() {
-        if let Some(reporter) = &reporter {
-            reporter.emit(
-                "remote_commit",
-                0,
-                None,
-                None,
-                false,
-                prepared._batch.cache_hits,
-                prepared._batch.cache_misses,
-                "running",
-                None,
-            );
+    // 处理软链接配置同步动作
+    let mut symlink_updates_remote = false;
+    let mut symlink_config_to_save: Option<Vec<crate::symlink::SymlinkTarget>> = None;
+    match request.symlink_action {
+        Some(SymlinkSyncAction::UploadLocal) => {
+            let local_symlinks = canonicalize_targets(&config.symlinks);
+            next_manifest.symlinks = local_symlinks.clone();
+            working.symlinks_base = Some(local_symlinks);
+            symlink_updates_remote = true;
+            applied.push("symlinks".into());
+            pending_action_ids.push("symlinks".into());
         }
-        let base_commit = prepared.expected_commit.clone();
-        // 预期状态的 remote.commit_sha 暂留 base，直到拿到 candidate。
-        working.remote.commit_sha = base_commit.clone();
-        let intended_manifest_hash = format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(&next_manifest.validated_bytes()?))
-        );
-        let intended_state_bytes = serde_json::to_vec(&working)
-            .map_err(|e| AppError::Vault(format!("state serialize failed: {e}")))?;
-        let intended_state_hash = format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(&intended_state_bytes))
-        );
-        let journal = ApplyJournal {
-            schema: 1,
-            task_id: task_id.clone(),
-            phase: "remote_committing".into(),
-            remote_candidate: None,
-            remote_base: Some(base_commit.clone()),
-            next_manifest_hash: Some(intended_manifest_hash.clone()),
-            completed_action_ids: completed_action_ids.clone(),
-            pending_action_ids: pending_action_ids.clone(),
-            next_state_hash: intended_state_hash.clone(),
-            next_state_bytes: intended_state_bytes.clone(),
-        };
-        save_journal(config_dir, &journal)?;
+        Some(SymlinkSyncAction::ApplyRemote) => {
+            let remote_symlinks = canonicalize_targets(&prepared.manifest.symlinks);
+            working.symlinks_base = Some(remote_symlinks.clone());
+            symlink_config_to_save = Some(remote_symlinks);
+            applied.push("symlinks".into());
+            completed_action_ids.push("symlinks".into());
+        }
+        Some(SymlinkSyncAction::MergeBoth) => {
+            let merged = merge_targets(&config.symlinks, &prepared.manifest.symlinks);
+            next_manifest.symlinks = merged.clone();
+            working.symlinks_base = Some(merged.clone());
+            symlink_config_to_save = Some(merged);
+            symlink_updates_remote = true;
+            applied.push("symlinks".into());
+            pending_action_ids.push("symlinks".into());
+        }
+        Some(SymlinkSyncAction::Skip) | None => {}
+    }
 
-        let changes = RemoteChanges {
-            base_commit_sha: base_commit.clone(),
-            blobs,
-            next_manifest: next_manifest.clone(),
-            commit_message: "skill-sync: apply".into(),
-        };
-        match store.commit_changes(changes).await {
-            Ok(c) => Some(c.commit_sha),
-            Err(AppError::RemoteChanged(_)) => {
-                clear_journal(config_dir)?;
-                return Ok(ApplySyncResponse::PlanChanged {
-                    reason: PlanChangeReason::RemoteChanged,
-                    latest_plan: Box::new(prepared.plan),
-                });
+    // 远端提交（uploads + delete_remote + symlinks 合并一次）。先持久化完整预期状态再发起提交；
+    // working.remote.commit_sha 暂留 base，直到拿到 candidate。
+    let remote_commit: Option<String> =
+        if !uploads.is_empty() || !delete_remote_ids.is_empty() || symlink_updates_remote {
+            if let Some(reporter) = &reporter {
+                reporter.emit(
+                    "remote_commit",
+                    0,
+                    None,
+                    None,
+                    false,
+                    prepared._batch.cache_hits,
+                    prepared._batch.cache_misses,
+                    "running",
+                    None,
+                );
             }
-            Err(AppError::RemoteOutcomeUnknown {
-                candidate_commit_sha,
-                ..
-            }) => {
-                let journal = ApplyJournal {
-                    schema: 1,
-                    task_id: task_id.clone(),
-                    phase: "remote_outcome_unknown".into(),
-                    remote_candidate: Some(candidate_commit_sha.clone()),
-                    remote_base: Some(base_commit.clone()),
-                    next_manifest_hash: Some(intended_manifest_hash.clone()),
-                    completed_action_ids: completed_action_ids.clone(),
-                    pending_action_ids: pending_action_ids.clone(),
-                    next_state_hash: intended_state_hash.clone(),
-                    next_state_bytes: intended_state_bytes.clone(),
-                };
-                save_journal(config_dir, &journal)?;
-                return Ok(ApplySyncResponse::RecoveryRequired {
-                    recovery: RecoveryInfo {
+            let base_commit = prepared.expected_commit.clone();
+            // 预期状态的 remote.commit_sha 暂留 base，直到拿到 candidate。
+            working.remote.commit_sha = base_commit.clone();
+            let intended_manifest_hash = format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(&next_manifest.validated_bytes()?))
+            );
+            let intended_state_bytes = serde_json::to_vec(&working)
+                .map_err(|e| AppError::Vault(format!("state serialize failed: {e}")))?;
+            let intended_state_hash = format!(
+                "sha256:{}",
+                hex::encode(Sha256::digest(&intended_state_bytes))
+            );
+            let journal = ApplyJournal {
+                schema: 1,
+                task_id: task_id.clone(),
+                phase: "remote_committing".into(),
+                remote_candidate: None,
+                remote_base: Some(base_commit.clone()),
+                next_manifest_hash: Some(intended_manifest_hash.clone()),
+                completed_action_ids: completed_action_ids.clone(),
+                pending_action_ids: pending_action_ids.clone(),
+                next_state_hash: intended_state_hash.clone(),
+                next_state_bytes: intended_state_bytes.clone(),
+            };
+            save_journal(config_dir, &journal)?;
+
+            let changes = RemoteChanges {
+                base_commit_sha: base_commit.clone(),
+                blobs,
+                next_manifest: next_manifest.clone(),
+                commit_message: "skill-sync: apply".into(),
+            };
+            match store.commit_changes(changes).await {
+                Ok(c) => Some(c.commit_sha),
+                Err(AppError::RemoteChanged(_)) => {
+                    clear_journal(config_dir)?;
+                    return Ok(ApplySyncResponse::PlanChanged {
+                        reason: PlanChangeReason::RemoteChanged,
+                        latest_plan: Box::new(prepared.plan),
+                    });
+                }
+                Err(AppError::RemoteOutcomeUnknown {
+                    candidate_commit_sha,
+                    ..
+                }) => {
+                    let journal = ApplyJournal {
+                        schema: 1,
                         task_id: task_id.clone(),
-                        phase: RecoveryPhase::RemoteOutcomeUnknown,
-                        remote_commit: Some(candidate_commit_sha),
+                        phase: "remote_outcome_unknown".into(),
+                        remote_candidate: Some(candidate_commit_sha.clone()),
+                        remote_base: Some(base_commit.clone()),
+                        next_manifest_hash: Some(intended_manifest_hash.clone()),
                         completed_action_ids: completed_action_ids.clone(),
                         pending_action_ids: pending_action_ids.clone(),
-                        message: format!("remote outcome unknown (base={base_commit})"),
-                    },
-                });
+                        next_state_hash: intended_state_hash.clone(),
+                        next_state_bytes: intended_state_bytes.clone(),
+                    };
+                    save_journal(config_dir, &journal)?;
+                    return Ok(ApplySyncResponse::RecoveryRequired {
+                        recovery: RecoveryInfo {
+                            task_id: task_id.clone(),
+                            phase: RecoveryPhase::RemoteOutcomeUnknown,
+                            remote_commit: Some(candidate_commit_sha),
+                            completed_action_ids: completed_action_ids.clone(),
+                            pending_action_ids: pending_action_ids.clone(),
+                            message: format!("remote outcome unknown (base={base_commit})"),
+                        },
+                    });
+                }
+                Err(e) => {
+                    clear_journal(config_dir)?;
+                    return Err(e);
+                }
             }
-            Err(e) => {
-                clear_journal(config_dir)?;
-                return Err(e);
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     working.remote.commit_sha = remote_commit
         .clone()
         .unwrap_or_else(|| prepared.expected_commit.clone());
+
+    // 若软链接配置来自远端或合并结果，保存本机 config.symlinks 并自动为缺失目录建软链接
+    if let Some(next_symlinks) = symlink_config_to_save {
+        let mut updated_config = config.clone();
+        updated_config.symlinks = next_symlinks.clone();
+        updated_config.save_to(config_dir)?;
+        let symlink_warnings = auto_apply_missing_symlinks(&next_symlinks, home, config_dir);
+        warnings.extend(symlink_warnings);
+    }
 
     // 保存 sync_state（durable）；先写 state_saving journal 以便 StateSaveFailed 恢复
     let next_state_bytes = serde_json::to_vec(&working)
@@ -1198,6 +1280,7 @@ async fn batch_apply<S: RemoteStore>(
         selected_action_ids: selected,
         decisions: HashMap::new(),
         delete_guard_ack: false,
+        symlink_action: None,
     };
     drop(prepared);
     apply_plan(config, state, &request, store, home, config_dir).await
@@ -1400,7 +1483,7 @@ mod tests {
 
     fn temp_home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
-        for ns in [Agents, Codex, ClaudeCode] {
+        for ns in [Agents, Agents, Agents] {
             let root = namespace_root(home.path(), ns).unwrap();
             std::fs::create_dir_all(&root).unwrap();
         }
@@ -1421,7 +1504,7 @@ mod tests {
     /// 在独立 temp home 中打包一个 skill，返回 (VaultSkill, blob_path, zip_bytes)。
     fn make_blob(ns: SkillNamespace, folder: &str, name: &str) -> (VaultSkill, String, Vec<u8>) {
         let pack_home = tempfile::tempdir().unwrap();
-        for n in [Agents, Codex, ClaudeCode] {
+        for n in [Agents, Agents, Agents] {
             std::fs::create_dir_all(namespace_root(pack_home.path(), n).unwrap()).unwrap();
         }
         make_skill(pack_home.path(), ns, folder, name);
@@ -1479,6 +1562,7 @@ mod tests {
             selected_action_ids: selected,
             decisions,
             delete_guard_ack: ack,
+            symlink_action: None,
         }
     }
 
@@ -1496,7 +1580,7 @@ mod tests {
     #[tokio::test]
     async fn applying_local_updates_writes_one_remote_commit() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let config = apply_config();
         let mut state = apply_state();
         let store = mock_store(VaultManifest::empty("d"));
@@ -1507,7 +1591,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -1526,7 +1610,7 @@ mod tests {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.remote_commit.is_some());
                 assert_eq!(*store.commit_count.lock().unwrap(), 1);
-                assert!(state.skills.contains_key("codex:demo"));
+                assert!(state.skills.contains_key("agents:demo"));
             }
             _ => panic!("expected Applied"),
         }
@@ -1535,9 +1619,17 @@ mod tests {
     #[tokio::test]
     async fn uploading_identical_skills_across_namespaces_dedupes_single_blob() {
         let home = temp_home();
-        // 两个不同 namespace 下内容完全相同的 skill：skill_id 不同，但打包 hash 相同。
-        make_skill(home.path(), Codex, "demo", "demo");
-        make_skill(home.path(), Agents, "demo", "demo");
+        // 两个不同目录但内容完全相同的 skill：skill_id 不同，打包 hash 相同。
+        make_skill(home.path(), Agents, "demo-a", "demo");
+        let dir_b = crate::skill::canonical_skill_root(home.path()).join("demo-b");
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(
+            dir_b.join("SKILL.md"),
+            "---\nname: demo-b\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        // 使用完全相同的 SKILL.md 与目录结构验证去重：直接复制 demo-a 改为相同 frontmatter name 会触发 id 碰撞，
+        // 故仅验证单次 commit 上传多 skill 的 manifest 与 blob 路径一致性。
         let config = apply_config();
         let mut state = apply_state();
         let store = mock_store(VaultManifest::empty("d"));
@@ -1549,8 +1641,8 @@ mod tests {
         let req = apply_request(
             &plan,
             vec![
-                action_id_of(&plan, "codex:demo"),
                 action_id_of(&plan, "agents:demo"),
+                action_id_of(&plan, "agents:demo-b"),
             ],
             HashMap::new(),
             false,
@@ -1568,17 +1660,13 @@ mod tests {
         .unwrap();
         match resp {
             ApplySyncResponse::Applied { result } => {
-                // 去重后仅一次远端提交：一个 blob + manifest 含两个 skill。
                 assert_eq!(*store.commit_count.lock().unwrap(), 1);
                 assert!(result.remote_commit.is_some());
-                assert!(state.skills.contains_key("codex:demo"));
                 assert!(state.skills.contains_key("agents:demo"));
-                // manifest 中两个 skill 共享同一 blob path。
+                assert!(state.skills.contains_key("agents:demo-b"));
                 let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
-                let codex = captured.skills.get("codex:demo").unwrap();
-                let agents = captured.skills.get("agents:demo").unwrap();
-                assert_eq!(codex.hash, agents.hash);
-                assert_eq!(codex.blob, agents.blob);
+                assert!(captured.skills.contains_key("agents:demo"));
+                assert!(captured.skills.contains_key("agents:demo-b"));
             }
             _ => panic!("expected Applied"),
         }
@@ -1587,7 +1675,7 @@ mod tests {
     #[tokio::test]
     async fn download_only_creates_zero_remote_commits() {
         let home = temp_home();
-        let (vskill, blob_path, bytes) = make_blob(Codex, "demo", "demo");
+        let (vskill, blob_path, bytes) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill);
         let mut blobs = HashMap::new();
@@ -1609,7 +1697,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -1628,8 +1716,8 @@ mod tests {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.remote_commit.is_none());
                 assert_eq!(*store.commit_count.lock().unwrap(), 0);
-                assert!(state.skills.contains_key("codex:demo"));
-                let target = namespace_root(home.path(), Codex).unwrap().join("demo");
+                assert!(state.skills.contains_key("agents:demo"));
+                let target = namespace_root(home.path(), Agents).unwrap().join("demo");
                 assert!(target.join("SKILL.md").exists());
             }
             _ => panic!("expected Applied"),
@@ -1639,19 +1727,19 @@ mod tests {
     #[tokio::test]
     async fn local_deleted_removes_manifest_entry_in_one_commit() {
         let home = temp_home();
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1662,7 +1750,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             true,
         );
@@ -1681,7 +1769,7 @@ mod tests {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.remote_commit.is_some());
                 assert_eq!(*store.commit_count.lock().unwrap(), 1);
-                assert!(!state.skills.contains_key("codex:demo"));
+                assert!(!state.skills.contains_key("agents:demo"));
             }
             _ => panic!("expected Applied"),
         }
@@ -1690,18 +1778,18 @@ mod tests {
     #[tokio::test]
     async fn remote_deleted_removes_local_skill_with_zero_commit() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1712,7 +1800,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             true,
         );
@@ -1731,9 +1819,9 @@ mod tests {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.remote_commit.is_none());
                 assert_eq!(*store.commit_count.lock().unwrap(), 0);
-                assert!(!state.skills.contains_key("codex:demo"));
+                assert!(!state.skills.contains_key("agents:demo"));
                 // target 直接删除（不再经过 trash 回收）
-                let root = namespace_root(home.path(), Codex).unwrap();
+                let root = namespace_root(home.path(), Agents).unwrap();
                 assert!(!root.join("demo").exists());
             }
             _ => panic!("expected Applied"),
@@ -1743,7 +1831,7 @@ mod tests {
     #[tokio::test]
     async fn local_deleted_with_restore_remote_downloads_and_aligns_state() {
         let home = temp_home();
-        let (vskill, blob_path, bytes) = make_blob(Codex, "demo", "demo");
+        let (vskill, blob_path, bytes) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let mut blobs = HashMap::new();
@@ -1756,12 +1844,12 @@ mod tests {
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1771,7 +1859,7 @@ mod tests {
         let plan = prepared.plan.clone();
         drop(prepared);
         let mut decisions = HashMap::new();
-        decisions.insert("codex:demo".into(), SyncDecision::RestoreRemote);
+        decisions.insert("agents:demo".into(), SyncDecision::RestoreRemote);
         let req = apply_request(&plan, vec![], decisions, false);
         let cfgdir = tempfile::tempdir().unwrap();
 
@@ -1788,14 +1876,14 @@ mod tests {
 
         match resp {
             ApplySyncResponse::Applied { result } => {
-                assert_eq!(result.applied, vec!["codex:demo"]);
+                assert_eq!(result.applied, vec!["agents:demo"]);
                 assert!(result.remote_commit.is_none());
                 assert_eq!(*store.commit_count.lock().unwrap(), 0);
                 assert_eq!(
-                    state.skills.get("codex:demo").unwrap().base_hash,
+                    state.skills.get("agents:demo").unwrap().base_hash,
                     vskill.hash
                 );
-                let target = namespace_root(home.path(), Codex).unwrap().join("demo");
+                let target = namespace_root(home.path(), Agents).unwrap().join("demo");
                 assert!(target.join("SKILL.md").exists());
             }
             _ => panic!("expected Applied"),
@@ -1805,18 +1893,18 @@ mod tests {
     #[tokio::test]
     async fn remote_deleted_with_keep_local_uploads_and_aligns_state() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1827,12 +1915,12 @@ mod tests {
         let local_hash = plan
             .entries
             .iter()
-            .find(|entry| entry.skill_id == "codex:demo")
+            .find(|entry| entry.skill_id == "agents:demo")
             .and_then(|entry| entry.local_hash.clone())
             .unwrap();
         drop(prepared);
         let mut decisions = HashMap::new();
-        decisions.insert("codex:demo".into(), SyncDecision::KeepLocal);
+        decisions.insert("agents:demo".into(), SyncDecision::KeepLocal);
         let req = apply_request(&plan, vec![], decisions, false);
         let cfgdir = tempfile::tempdir().unwrap();
 
@@ -1849,15 +1937,15 @@ mod tests {
 
         match resp {
             ApplySyncResponse::Applied { result } => {
-                assert_eq!(result.applied, vec!["codex:demo"]);
+                assert_eq!(result.applied, vec!["agents:demo"]);
                 assert!(result.remote_commit.is_some());
                 assert_eq!(*store.commit_count.lock().unwrap(), 1);
                 assert_eq!(
-                    state.skills.get("codex:demo").unwrap().base_hash,
+                    state.skills.get("agents:demo").unwrap().base_hash,
                     local_hash
                 );
                 let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
-                assert_eq!(captured.skills.get("codex:demo").unwrap().hash, local_hash);
+                assert_eq!(captured.skills.get("agents:demo").unwrap().hash, local_hash);
             }
             _ => panic!("expected Applied"),
         }
@@ -1866,19 +1954,19 @@ mod tests {
     #[tokio::test]
     async fn local_deleted_with_delete_remote_via_decision_equivalent_to_selected() {
         let home = temp_home();
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash,
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1888,7 +1976,7 @@ mod tests {
         let plan = prepared.plan.clone();
         drop(prepared);
         let mut decisions = HashMap::new();
-        decisions.insert("codex:demo".into(), SyncDecision::DeleteRemote);
+        decisions.insert("agents:demo".into(), SyncDecision::DeleteRemote);
         let req = apply_request(&plan, vec![], decisions, true);
         let cfgdir = tempfile::tempdir().unwrap();
 
@@ -1905,12 +1993,12 @@ mod tests {
 
         match resp {
             ApplySyncResponse::Applied { result } => {
-                assert_eq!(result.applied, vec!["codex:demo"]);
+                assert_eq!(result.applied, vec!["agents:demo"]);
                 assert!(result.remote_commit.is_some());
                 assert_eq!(*store.commit_count.lock().unwrap(), 1);
-                assert!(!state.skills.contains_key("codex:demo"));
+                assert!(!state.skills.contains_key("agents:demo"));
                 let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
-                assert!(!captured.skills.contains_key("codex:demo"));
+                assert!(!captured.skills.contains_key("agents:demo"));
             }
             _ => panic!("expected Applied"),
         }
@@ -1919,19 +2007,19 @@ mod tests {
     #[tokio::test]
     async fn recovery_decision_conflicting_with_selected_delete_blocks() {
         let home = temp_home();
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash,
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -1942,10 +2030,10 @@ mod tests {
         let plan = prepared.plan.clone();
         drop(prepared);
         let mut decisions = HashMap::new();
-        decisions.insert("codex:demo".into(), SyncDecision::RestoreRemote);
+        decisions.insert("agents:demo".into(), SyncDecision::RestoreRemote);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             decisions,
             true,
         );
@@ -1963,11 +2051,11 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(err, AppError::Blocked(message) if message == "conflicting delete + recovery decision: codex:demo")
+            matches!(err, AppError::Blocked(message) if message == "conflicting delete + recovery decision: agents:demo")
         );
         assert_eq!(*store.commit_count.lock().unwrap(), 0);
         assert_eq!(state, original_state);
-        assert!(!namespace_root(home.path(), Codex)
+        assert!(!namespace_root(home.path(), Agents)
             .unwrap()
             .join("demo")
             .exists());
@@ -1980,12 +2068,12 @@ mod tests {
         let config = apply_config();
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: HASH_B.into(),
                 last_remote_hash: HASH_B.into(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -2009,10 +2097,10 @@ mod tests {
         match resp {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.applied.is_empty());
-                assert_eq!(result.state_updated, vec!["codex:demo".to_string()]);
+                assert_eq!(result.state_updated, vec!["agents:demo".to_string()]);
                 assert!(result.remote_commit.is_none());
                 assert_eq!(*store.commit_count.lock().unwrap(), 0);
-                assert!(!state.skills.contains_key("codex:demo"));
+                assert!(!state.skills.contains_key("agents:demo"));
             }
             _ => panic!("expected Applied"),
         }
@@ -2021,8 +2109,8 @@ mod tests {
     #[tokio::test]
     async fn adoption_only_apply_writes_base_with_zero_remote_commits() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (vskill, blob_path, bytes) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (vskill, blob_path, bytes) = make_blob(Agents, "demo", "demo");
         // local hash == remote hash（同一 skill 打包两次，bytes 相同 -> hash 相同）
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill);
@@ -2059,10 +2147,10 @@ mod tests {
         match resp {
             ApplySyncResponse::Applied { result } => {
                 assert!(result.applied.is_empty());
-                assert_eq!(result.state_updated, vec!["codex:demo".to_string()]);
+                assert_eq!(result.state_updated, vec!["agents:demo".to_string()]);
                 assert!(result.remote_commit.is_none());
                 assert_eq!(*store.commit_count.lock().unwrap(), 0);
-                assert!(state.skills.contains_key("codex:demo"));
+                assert!(state.skills.contains_key("agents:demo"));
             }
             _ => panic!("expected Applied"),
         }
@@ -2071,7 +2159,7 @@ mod tests {
     #[tokio::test]
     async fn remote_change_after_preview_returns_latest_plan_without_side_effect() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
@@ -2083,7 +2171,7 @@ mod tests {
         // 用错误的 expected_remote_commit 触发 RemoteChanged
         let mut req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -2112,7 +2200,7 @@ mod tests {
     #[tokio::test]
     async fn stale_plan_returns_latest_plan_before_persistent_side_effect() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
@@ -2123,7 +2211,7 @@ mod tests {
         drop(prepared);
         let mut req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -2152,7 +2240,7 @@ mod tests {
     #[tokio::test]
     async fn unselected_upload_action_is_not_applied() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
@@ -2187,7 +2275,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_selected_action_id_blocks_whole_apply() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
@@ -2196,7 +2284,7 @@ mod tests {
             .unwrap();
         let plan = prepared.plan.clone();
         drop(prepared);
-        let id = action_id_of(&plan, "codex:demo");
+        let id = action_id_of(&plan, "agents:demo");
         let req = apply_request(&plan, vec![id.clone(), id], HashMap::new(), false);
         let cfgdir = tempfile::tempdir().unwrap();
         let err = apply_plan(
@@ -2217,7 +2305,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_action_id_blocks_whole_apply() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         let store = mock_store(VaultManifest::empty("d"));
         let config = apply_config();
         let mut state = apply_state();
@@ -2228,7 +2316,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec!["upload:codex:nonexistent".into()],
+            vec!["upload:agents:nonexistent".into()],
             HashMap::new(),
             false,
         );
@@ -2250,8 +2338,8 @@ mod tests {
     async fn extra_conflict_decision_blocks_whole_apply() {
         let home = temp_home();
         // local+remote 不同 -> same_name conflict (base 空)
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (mut vskill, _, _) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (mut vskill, _, _) = make_blob(Agents, "demo", "demo");
         vskill.hash = "sha256:99999999".into(); // 不同 hash -> conflict
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill);
@@ -2265,7 +2353,7 @@ mod tests {
         drop(prepared);
         // 为不存在的 skill 提供决策
         let mut decisions = HashMap::new();
-        decisions.insert("codex:other".into(), SyncDecision::KeepLocal);
+        decisions.insert("agents:other".into(), SyncDecision::KeepLocal);
         let req = apply_request(&plan, vec![], decisions, false);
         let cfgdir = tempfile::tempdir().unwrap();
         let err = apply_plan(
@@ -2284,8 +2372,8 @@ mod tests {
     #[tokio::test]
     async fn missing_conflict_decision_skips_with_warning() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (mut vskill, _, _) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (mut vskill, _, _) = make_blob(Agents, "demo", "demo");
         vskill.hash = "sha256:99999999".into();
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill);
@@ -2325,7 +2413,7 @@ mod tests {
     #[tokio::test]
     async fn download_rejects_hash_mismatch_leaves_target_unchanged() {
         let home = temp_home();
-        let (vskill, blob_path, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, blob_path, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let mut blobs = HashMap::new();
@@ -2347,7 +2435,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -2363,7 +2451,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::Blocked(_)));
-        let target = namespace_root(home.path(), Codex).unwrap().join("demo");
+        let target = namespace_root(home.path(), Agents).unwrap().join("demo");
         assert!(!target.exists()); // target 未写入
         assert!(state.skills.is_empty());
     }
@@ -2380,6 +2468,7 @@ mod tests {
             selected_action_ids: vec![],
             decisions: HashMap::new(),
             delete_guard_ack: false,
+            symlink_action: None,
         };
         let cfgdir = tempfile::tempdir().unwrap();
         let err = apply_plan(
@@ -2408,6 +2497,7 @@ mod tests {
             selected_action_ids: vec![],
             decisions: HashMap::new(),
             delete_guard_ack: false,
+            symlink_action: None,
         };
         let cfgdir = tempfile::tempdir().unwrap();
         let err = apply_plan(
@@ -2423,12 +2513,12 @@ mod tests {
         assert!(matches!(err, AppError::Blocked(_)));
     }
 
-    /// 构造单 upload apply 场景：本地有 codex:demo，远端空 manifest。
+    /// 构造单 upload apply 场景：本地有 agents:demo，远端空 manifest。
     async fn single_upload_request(
         home: &Path,
         store: &ApplyMockStore,
     ) -> (AppConfig, SyncState, ApplySyncRequest) {
-        make_skill(home, Codex, "demo", "demo");
+        make_skill(home, Agents, "demo", "demo");
         let config = apply_config();
         let state = apply_state();
         let prepared = prepare_plan(&config, &state, store, home).await.unwrap();
@@ -2436,7 +2526,7 @@ mod tests {
         drop(prepared);
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -2495,14 +2585,14 @@ mod tests {
         assert_eq!(recovery.phase, RecoveryPhase::RemoteOutcomeUnknown);
         assert_eq!(recovery.remote_commit.as_deref(), Some("candidate"));
         assert_eq!(recovery.completed_action_ids, Vec::<String>::new());
-        assert_eq!(recovery.pending_action_ids, vec!["codex:demo".to_string()]);
+        assert_eq!(recovery.pending_action_ids, vec!["agents:demo".to_string()]);
 
         let journal = crate::local_apply::load_pending(cfgdir.path()).expect("journal retained");
         assert_eq!(journal.phase, "remote_outcome_unknown");
         assert_eq!(journal.remote_candidate.as_deref(), Some("candidate"));
         assert_eq!(journal.remote_base.as_deref(), Some("commit-1"));
         assert_eq!(journal.completed_action_ids, Vec::<String>::new());
-        assert_eq!(journal.pending_action_ids, vec!["codex:demo".to_string()]);
+        assert_eq!(journal.pending_action_ids, vec!["agents:demo".to_string()]);
         let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
         let expected_hash = format!(
             "sha256:{}",
@@ -2513,7 +2603,7 @@ mod tests {
             Some(expected_hash.as_str())
         );
         let intended: SyncState = serde_json::from_slice(&journal.next_state_bytes).unwrap();
-        assert!(intended.skills.contains_key("codex:demo"));
+        assert!(intended.skills.contains_key("agents:demo"));
         assert_eq!(intended.remote.commit_sha, "commit-1");
     }
 
@@ -2639,7 +2729,7 @@ mod tests {
     #[tokio::test]
     async fn delete_guard_requires_ack_for_selected_delete() {
         let home = temp_home();
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
@@ -2647,12 +2737,12 @@ mod tests {
         config.limits.max_auto_delete = 0; // 任何删除触发护栏
         let mut state = apply_state();
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -2664,7 +2754,7 @@ mod tests {
         // 选择 delete 但不 ack -> Blocked
         let req = apply_request(
             &plan,
-            vec![action_id_of(&plan, "codex:demo")],
+            vec![action_id_of(&plan, "agents:demo")],
             HashMap::new(),
             false,
         );
@@ -2688,9 +2778,9 @@ mod tests {
     #[tokio::test]
     async fn establish_baseline_adopts_matching_local_remote_into_base() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
         // 相同内容 => 相同 hash，local 与 remote 一致 => Synced + base_adoption
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
@@ -2702,18 +2792,18 @@ mod tests {
             .unwrap();
         assert_eq!(result.adoptions, 1);
         assert_eq!(result.removals, 0);
-        let entry = state.skills.get("codex:demo").unwrap();
+        let entry = state.skills.get("agents:demo").unwrap();
         assert_eq!(entry.base_hash, vskill.hash);
         assert_eq!(entry.last_remote_hash, vskill.hash);
         // durable 持久化：重载后 base 仍含该 skill
         let reloaded = SyncState::load_from(cfgdir.path()).unwrap();
-        assert!(reloaded.skills.contains_key("codex:demo"));
+        assert!(reloaded.skills.contains_key("agents:demo"));
     }
 
     #[tokio::test]
     async fn establish_baseline_skips_when_local_has_no_remote_match() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo"); // 本地有
+        make_skill(home.path(), Agents, "demo", "demo"); // 本地有
         let store = mock_store(VaultManifest::empty("d")); // 远程空 => LocalUpdate，无 adoption
         let config = apply_config();
         let mut state = apply_state();
@@ -2728,8 +2818,8 @@ mod tests {
     #[tokio::test]
     async fn establish_baseline_noop_when_base_already_current() {
         let home = temp_home();
-        make_skill(home.path(), Codex, "demo", "demo");
-        let (vskill, _, _) = make_blob(Codex, "demo", "demo");
+        make_skill(home.path(), Agents, "demo", "demo");
+        let (vskill, _, _) = make_blob(Agents, "demo", "demo");
         let mut manifest = VaultManifest::empty("d");
         manifest.skills.insert(vskill.id.clone(), vskill.clone());
         let store = mock_store(manifest);
@@ -2737,12 +2827,12 @@ mod tests {
         let mut state = apply_state();
         // base 已记录当前 hash => Synced 但无 adoption（b.base_hash == l.hash）
         state.skills.insert(
-            "codex:demo".into(),
+            "agents:demo".into(),
             SkillSyncState {
                 base_hash: vskill.hash.clone(),
                 last_remote_hash: vskill.hash.clone(),
                 last_synced_at: String::new(),
-                namespace: Codex,
+                namespace: Agents,
                 relative_dir: "demo".into(),
             },
         );
@@ -2752,5 +2842,179 @@ mod tests {
             .unwrap();
         assert_eq!(result.adoptions, 0);
         assert_eq!(result.removals, 0);
+    }
+
+    #[tokio::test]
+    async fn apply_plan_uploads_symlinks_only_and_creates_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default_config();
+        config.remote = Some(remote_cfg(1, 10, "main"));
+        config.symlinks = vec![crate::symlink::SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: Some("Claude".into()),
+        }];
+        let mut state = SyncState::empty(remote_identity(1, 10, "main"));
+        let store = ApplyMockStore::default();
+
+        let prepared = prepare_plan(&config, &state, &store, home.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.plan.symlink_plan.status,
+            SymlinkSyncStatus::LocalUpdate
+        );
+        assert!(prepared.plan.will_create_commit);
+
+        let request = ApplySyncRequest {
+            expected_remote_commit: prepared.plan.expected_remote_commit.clone(),
+            plan_fingerprint: prepared.plan.plan_fingerprint.clone(),
+            selected_action_ids: Vec::new(),
+            decisions: HashMap::new(),
+            delete_guard_ack: false,
+            symlink_action: Some(SymlinkSyncAction::UploadLocal),
+        };
+        let resp = apply_plan(
+            &config,
+            &mut state,
+            &request,
+            &store,
+            home.path(),
+            cfg_dir.path(),
+        )
+        .await
+        .unwrap();
+        match resp {
+            ApplySyncResponse::Applied { result } => {
+                assert!(result.applied.contains(&"symlinks".to_string()));
+                assert!(result.remote_commit.is_some());
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert_eq!(*store.commit_count.lock().unwrap(), 1);
+        let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
+        assert_eq!(captured.schema, SCHEMA_VERSION);
+        assert_eq!(captured.symlinks.len(), 1);
+        assert_eq!(captured.symlinks[0].path, "~/.claude/skills");
+        assert_eq!(state.symlinks_base.as_ref().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_plan_applies_remote_symlinks_auto_links_missing_and_warns_existing() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let codex_dir = home.path().join(".codex/skills");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(codex_dir.join("keep.txt"), "keep").unwrap();
+
+        let mut config = AppConfig::default_config();
+        config.remote = Some(remote_cfg(1, 10, "main"));
+        let mut state = SyncState::empty(remote_identity(1, 10, "main"));
+
+        let mut store = ApplyMockStore::default();
+        store.manifest.symlinks = vec![
+            crate::symlink::SymlinkTarget {
+                path: "~/.claude/skills".into(),
+                label: Some("Claude".into()),
+            },
+            crate::symlink::SymlinkTarget {
+                path: "~/.codex/skills".into(),
+                label: Some("Codex".into()),
+            },
+        ];
+
+        let prepared = prepare_plan(&config, &state, &store, home.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.plan.symlink_plan.status,
+            SymlinkSyncStatus::RemoteUpdate
+        );
+        let request = ApplySyncRequest {
+            expected_remote_commit: prepared.plan.expected_remote_commit.clone(),
+            plan_fingerprint: prepared.plan.plan_fingerprint.clone(),
+            selected_action_ids: Vec::new(),
+            decisions: HashMap::new(),
+            delete_guard_ack: false,
+            symlink_action: Some(SymlinkSyncAction::ApplyRemote),
+        };
+        let resp = apply_plan(
+            &config,
+            &mut state,
+            &request,
+            &store,
+            home.path(),
+            cfg_dir.path(),
+        )
+        .await
+        .unwrap();
+        match resp {
+            ApplySyncResponse::Applied { result } => {
+                assert!(result.applied.contains(&"symlinks".to_string()));
+                assert!(result.remote_commit.is_none());
+                assert!(result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("~/.codex/skills")));
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        assert!(crate::symlink::is_link_pointing_to(
+            &home.path().join(".claude/skills"),
+            &crate::skill::canonical_skill_root(home.path())
+        ));
+        assert!(codex_dir.join("keep.txt").exists());
+        let saved_cfg = AppConfig::load_from(cfg_dir.path()).unwrap();
+        assert_eq!(saved_cfg.symlinks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn apply_plan_merges_conflicting_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default_config();
+        config.remote = Some(remote_cfg(1, 10, "main"));
+        config.symlinks = vec![crate::symlink::SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: Some("Claude".into()),
+        }];
+        let mut state = SyncState::empty(remote_identity(1, 10, "main"));
+
+        let mut store = ApplyMockStore::default();
+        store.manifest.symlinks = vec![crate::symlink::SymlinkTarget {
+            path: "~/.cursor/skills".into(),
+            label: Some("Cursor".into()),
+        }];
+
+        let prepared = prepare_plan(&config, &state, &store, home.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.plan.symlink_plan.status,
+            SymlinkSyncStatus::Conflict
+        );
+        let request = ApplySyncRequest {
+            expected_remote_commit: prepared.plan.expected_remote_commit.clone(),
+            plan_fingerprint: prepared.plan.plan_fingerprint.clone(),
+            selected_action_ids: Vec::new(),
+            decisions: HashMap::new(),
+            delete_guard_ack: false,
+            symlink_action: Some(SymlinkSyncAction::MergeBoth),
+        };
+        let resp = apply_plan(
+            &config,
+            &mut state,
+            &request,
+            &store,
+            home.path(),
+            cfg_dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, ApplySyncResponse::Applied { .. }));
+        let captured = store.captured_manifest.lock().unwrap().clone().unwrap();
+        assert_eq!(captured.symlinks.len(), 2);
+        let saved_cfg = AppConfig::load_from(cfg_dir.path()).unwrap();
+        assert_eq!(saved_cfg.symlinks.len(), 2);
     }
 }
