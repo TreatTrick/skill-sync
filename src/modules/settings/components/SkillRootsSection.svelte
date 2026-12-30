@@ -62,12 +62,15 @@
     { labelKey: 'settings.symlinks.presets.opencode', path: '~/.config/opencode/skills' },
   ] as const
 
+  const MAX_PREVIEW_CONFLICTS = 5
+
   let customPath = $state('')
   let customLabel = $state('')
   let busy = $state(false)
   let migrateTarget = $state<SymlinkEntryStatus | null>(null)
   let migrateDialogOpen = $state(false)
   let migratePolicy = $state<MergeConflictPolicy>('skip_existing')
+  let conflictsExpanded = $state(false)
   let removeTarget = $state<SymlinkEntryStatus | null>(null)
   let removeDialogOpen = $state(false)
   let unlinkLocal = $state(true)
@@ -206,6 +209,7 @@
   const openMigrateDialog = (entry: SymlinkEntryStatus): void => {
     migrateTarget = entry
     migratePolicy = 'skip_existing'
+    conflictsExpanded = false
     migrateDialogOpen = true
   }
 
@@ -429,13 +433,50 @@
           {t('settings.symlinks.migrateSkillCount', { count: migrateTarget.existing_skill_count })}
         </p>
         {#if migrateTarget.conflict_skill_names.length > 0}
+          {@const totalConflicts = migrateTarget.conflict_skill_names.length}
+          {@const hasExtraConflicts = totalConflicts > MAX_PREVIEW_CONFLICTS}
+          {@const visibleConflicts = conflictsExpanded
+            ? migrateTarget.conflict_skill_names
+            : migrateTarget.conflict_skill_names.slice(0, MAX_PREVIEW_CONFLICTS)}
           <div class="callout">
             <AlertTriangle class="ic" />
-            <div class="grow">
-              {t('settings.symlinks.migrateConflictWarning', {
-                count: migrateTarget.conflict_skill_names.length,
-                names: migrateTarget.conflict_skill_names.join(', '),
-              })}
+            <div class="grid min-w-0 grow gap-2">
+              <p>
+                {t('settings.symlinks.migrateConflictWarning', {
+                  count: totalConflicts,
+                })}
+              </p>
+              {#if conflictsExpanded}
+                <div
+                  class="max-h-40 overflow-y-auto rounded-md border border-border bg-surface p-2 font-mono text-xs text-foreground"
+                >
+                  {visibleConflicts.join(', ')}
+                </div>
+              {:else}
+                <p class="font-mono text-xs text-muted-foreground">
+                  {visibleConflicts.join(', ')}{#if hasExtraConflicts}
+                    · {t('settings.symlinks.migrateConflictMore', {
+                      count: totalConflicts - MAX_PREVIEW_CONFLICTS,
+                    })}
+                  {/if}
+                </p>
+              {/if}
+              {#if hasExtraConflicts}
+                <div>
+                  <Button
+                    class="btn sm ghost"
+                    onclick={() => (conflictsExpanded = !conflictsExpanded)}
+                    type="button"
+                    variant="ghost"
+                  >
+                    {conflictsExpanded
+                      ? t('settings.symlinks.collapseConflicts')
+                      : t('settings.symlinks.showAllConflicts', {
+                          count: totalConflicts,
+                        })}
+                  </Button>
+                </div>
+              {/if}
             </div>
           </div>
           <div class="grid gap-2">
