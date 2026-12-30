@@ -2,6 +2,25 @@
 
 All notable changes to Skill Sync are documented here.
 
+## [1.2.0] - 2026-12-30
+
+### Added
+
+- Unified all Skills under a single global directory (`~/.agents/skills`) with cross-platform whole-directory symlink management (`symlink` on macOS/Linux; `symlink_dir` with automatic Directory Junction fallback on Windows without requiring admin privileges).
+- Added symlink management in Settings with one-click presets (Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Windsurf, OpenCode), custom directory input with a native folder picker, repair/batch apply actions, and safe unlink confirmation.
+- Added safe migration for existing non-empty directories (`Merge & link`), letting users choose conflict resolution while automatically backing up skipped or overwritten copies locally.
+- Added cloud sync for symlink configuration in `manifest.json` (`schema: 2`) with full three-way diffing, conflict choices (`Keep local`, `Use remote`, `Merge both`, `Skip`), automatic creation of missing symlinks on new machines, and warnings for existing directories that require manual merge.
+
+### Changed
+
+- Replaced the legacy three-namespace (`agents` / `codex` / `claude-code`) duplicated sync model with the single `~/.agents/skills` source of truth; reserved directories such as `.system` are ignored automatically.
+- Maintained backward-compatible parsing for legacy `schema: 1` Vault manifests (folding `codex:*` and `claude-code:*` into `agents:*`) and legacy `sync_state.json` files.
+- Updated application, website, Rust crate, and installer links to version `1.2.0`.
+
+### Fixed
+
+- Fixed downloading Skill packages or `manifest.json` files larger than 1 MB from GitHub by validating the 40-character Git blob SHA and falling back to the Git Blobs API when the Contents API returns `encoding: "none"`.
+
 ## [1.1.1] - 2026-11-17
 
 ### Added

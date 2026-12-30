@@ -43,6 +43,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: ${{ matrix.targets }}
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const version = (process.env.RELEASE_TAG || "").replace(/^v/, "");
+            const text = fs.readFileSync("CHANGELOG.md", "utf8");
+            const header = `## [${version}]`;
+            const start = text.indexOf(header);
+            if (start === -1) {
+              throw new Error(`Release notes not found in CHANGELOG.md for version ${version}`);
+            }
+            const afterHeader = text.indexOf("\n", start);
+            const rest = afterHeader === -1 ? "" : text.slice(afterHeader + 1);
+            const nextSection = rest.search(/^## \[/m);
+            const body = (nextSection === -1 ? rest : rest.slice(0, nextSection)).trim();
+            if (!body) {
+              throw new Error(`Release notes are empty in CHANGELOG.md for version ${version}`);
+            }
+            const delimiter = `EOF_${Date.now()}`;
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `body<<${delimiter}\n${body}\n${delimiter}\n`);
+          '
       - run: npm ci
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -52,9 +77,10 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Skill Sync v__VERSION__'
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
-          generateReleaseNotes: true
+          generateReleaseNotes: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
