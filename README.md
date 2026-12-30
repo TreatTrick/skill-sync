@@ -1,19 +1,15 @@
 <p align="center">
-  <img src="src-tauri/icons/icon.png" width="140" alt="Skill Sync logo" />
-</p>
-
-<p align="center">
-  🌐 <strong>The Only Official Website:</strong> <a href="https://treattrick.github.io/skill-sync/">treattrick.github.io/skill-sync</a>
+  <img src="src-tauri/icons/icon.png" width="128" alt="Skill Sync logo" />
 </p>
 
 <h1 align="center">Skill Sync</h1>
 
 <p align="center">
-  <strong>Keep your Claude Code, Codex, and AI agent Skills in sync across machines through your own private GitHub repository.</strong>
+  <strong>Store all AI Skills once in <code>~/.agents/skills</code>, share them with Claude Code / Codex / Cursor / Gemini via directory symlinks, and sync across machines through your private GitHub repo.</strong>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://treattrick.github.io/skill-sync/">Official Website</a>
 </p>
 
 <p align="center">
@@ -23,147 +19,81 @@
 </p>
 
 <p align="center">
-  <img src="gif/skillSyncEnglish.gif" alt="Skill Sync demo" width="720" />
+  <img src="gif/skillSyncEnglish.gif" alt="Skill Sync v1.2.0 interactive demo" width="840" />
 </p>
 
-<p align="center"><sub>The interface demo uses sample data.</sub></p>
+<p align="center"><sub>End-to-end demo: merge an existing folder into <code>~/.agents/skills</code>, preview changes, resolve a conflict inline, and apply sync (sample data).</sub></p>
 
-## Download
+## Download (v1.2.0)
 
-Installers for the latest **1.2.0** release, direct from GitHub:
-
-| Platform      | Download                                                                                                                           | Type          |
+| Platform      | Installer                                                                                                                          | Type          |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------- |
 | Windows x64   | [Skill.Sync_1.2.0_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64-setup.exe) | EXE installer |
 | Windows x64   | [Skill.Sync_1.2.0_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64_en-US.msi) | MSI installer |
 | Apple Silicon | [Skill.Sync_1.2.0_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_aarch64.dmg)     | macOS DMG     |
 
-Windows may show a security warning because the current installer is unsigned. For other builds and older versions, see the [releases page](https://github.com/TreatTrick/skill-sync/releases).
+> Windows may display a security warning because the current installer is unsigned. See the [Releases page](https://github.com/TreatTrick/skill-sync/releases) for all versions.
 
-## See Skill Sync in action
+## How It Works in One Picture
 
-Your Skills stay in their existing tool directories. Skill Sync gives you a clear, local workflow for moving them through a GitHub repository you control.
+Stop copying the same Skill folders across three directories and syncing duplicates to the cloud. **Keep one source of truth in `~/.agents/skills`**, link every AI tool to it, and sync the symlink list as lightweight config.
 
-### Your Vault, your repository
-
-Create a dedicated GitHub repository as the Vault. A private repository is recommended so your Skill files remain visible only to you.
-
-### Only the repository you select
-
-Install the GitHub App for the Vault repository only. Skill Sync needs read and write access to repository contents plus read-only metadata, not access to every repository you own.
-
-### Review every change before it happens
-
-Review a grouped change list for conflicts, deletes, uploads, and downloads. Resolve conflicts and deletes inline, inspect each Skill's path and base/local/remote hashes, then check the upload, download, delete, and commit summary before applying.
-
-### Continue on another machine without losing edits
-
-Connect the same Vault on another computer to download remote Skills. Local and remote changes stay visible, and conflicts require an explicit choice instead of silently overwriting work.
-
-## Why Skill Sync
-
-Copying Skills by hand between computers is slow and makes it easy to overwrite a newer edit. Skill Sync gives Codex, Claude Code, and general agent Skills one GitHub Vault (a private repository is recommended), while keeping scanning, comparison, and apply operations on your machine.
-
-There is no SaaS account or custom sync server, no Git, PAT, or SSH setup, and no telemetry.
-
-## Highlights
-
-- **Local-first:** your Skills stay in their normal tool directories and sync through a repository you control (a private one is recommended).
-- **A clear change list:** review conflicts, deletes, uploads, downloads, and blocked items in that order; synced Skills are collapsed by default.
-- **Inline decisions:** when both sides changed, choose whether to keep local content, use remote content, or skip directly in the row and see the outcome immediately.
-- **Predictable apply:** the persistent footer summarizes selected items, uploads, downloads, deletes, commit creation, and unresolved conflicts before apply.
-- **Safer deletes:** each deletion starts at “defer”; deleting more than the configured threshold requires an additional confirmation in the footer, and accepted local deletes go to a local trash directory.
-- **Content-based comparison:** a three-way `base` / `local` / `remote` content-hash comparison detects real changes without relying on timestamps.
-- **Recovery-aware apply:** interrupted applies retain recovery state so the app can resume instead of blindly repeating completed work.
-
-## How it works
-
-1. Follow the six-step in-app **Onboarding** flow and authorize with the GitHub App Device Flow.
-2. Install the GitHub App for selected repositories and bind exactly one repository (private recommended) as the Vault.
-3. Open **Sync**, make inline conflict and delete choices, review the action summary, and apply the selected changes.
-
-The workspace is available only after the Vault is ready. Ongoing configuration lives in **Settings**.
-
-## Supported directories
-
-V1 scans these fixed user-level roots:
-
-| Namespace     | Root               |
-| ------------- | ------------------ |
-| `agents`      | `~/.agents/skills` |
-| `codex`       | `~/.codex/skills`  |
-| `claude-code` | `~/.claude/skills` |
-
-Project-level directories and custom roots are outside V1. The reserved `~/.codex/skills/.system` directory is excluded from scanning.
-
-## Vault and sync model
-
-The Vault has exactly this content layout:
-
-```text
-manifest.json
-blobs/sha256/<sha256>.skill.zip
+```mermaid
+flowchart LR
+  C["Claude Code\n~/.claude/skills"] -- "directory symlink" --> A["Global root\n~/.agents/skills"]
+  X["Codex / Cursor\nGemini / custom path"] -- "directory symlink" --> A
+  A <-- "Three-way hash sync\n(Skills + symlink list)" --> V[("Your private GitHub Vault\nmanifest.json + blobs/")]
+  V <-- "Pull & auto-link on new PC" --> B["Another machine\n~/.agents/skills"]
 ```
 
-Each Skill is packed as a canonical ZIP whose content hash determines its content-addressed blob path. The manifest is the remote index. Skill Sync compares the last successfully synced `base` hash with current `local` and `remote` hashes to classify uploads, downloads, deletes, and conflicts.
+## Two Core Workflows
 
-The remote Vault does not contain credentials, local sync state, trash, or recovery data. See the [GitHub Vault design](docs/github-base-refactor-design.md) for protocol and conflict details.
+### 1. One Source of Truth, Shared via Symlinks
 
-## Privacy and safety
+![Global root and directory symlink management](docs/images/symlinks-en.png)
 
-- The GitHub App requests only **Contents: read and write** and **Metadata: read-only**.
-- Installation must use **selected repositories** and expose exactly one Vault repository to Skill Sync.
-- A private repository is the recommended default. A public repository is allowed, but its Skill files and Git history are visible to everyone; Skill Sync asks you to confirm before binding a public Vault.
-- Credentials are stored in the operating system keyring. The desktop app contains no GitHub App client secret or private key.
-- Skill Sync has no telemetry and does not operate a SaaS account or custom sync server.
-- Remote deletes remove manifest entries. Accepted local deletes move Skill directories into the local trash area instead of permanently deleting them.
-- Once an apply has made persistent changes, failures are recorded for recovery and new sync work is held until recovery is resumed.
+- **One-click presets**: Add Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Windsurf, or OpenCode in one click—or pick any custom directory.
+- **Safe migration for existing folders**: Never overwrites existing Skills blindly. Click **Merge & link** to move files into `~/.agents/skills`, choose how to handle conflicts, and back up skipped/overwritten copies locally.
+- **Cross-platform & safe**: Uses `symlink` on macOS/Linux and automatically falls back to Directory Junctions on Windows without admin rights. Removing a config entry only removes the link—never your files.
 
-## Getting started
+### 2. Preview Every Change, Resolve Conflicts Inline
 
-1. Download the Windows x64 or Apple Silicon installer from [Download](#download) above.
-2. Install and launch Skill Sync. Windows may show a security warning because its current installer is unsigned.
-3. Complete authorization and Vault binding from the in-app **Onboarding** flow.
-4. Preview and apply your first plan from **Sync**.
+![Sync preview with symlink config and inline conflict resolution](docs/images/sync-en.png)
 
-Onboarding is the normal authorization path. If you do not yet have a repository, Onboarding can open GitHub's new-repository page for you; after creating one, install or adjust the GitHub App and re-check. If needed, you can also open the [direct GitHub App installation page](https://github.com/apps/tt-skills-sync/installations/new), select repositories, and grant the App access to exactly one Vault repository (private recommended).
+- **Symlink config syncs with your Skills**: On a new computer, Skill Sync downloads your Skills and auto-creates missing symlinks while warning you about existing folders that need manual merging.
+- **Three-way content hashing**: Compares `base` / `local` / `remote` SHA-256 content hashes rather than timestamps, with automatic Git Blobs API fallback for files over 1 MB.
+- **No silent overwrites**: Resolve conflicts inline (**Keep local / Use remote / Skip**). Deletions default to deferred and trigger a confirmation guard past the configured threshold.
+
+## Get Started in 3 Steps
+
+1. **Authorize & bind a private Vault**: Sign in via GitHub Device Flow, create a **Private** repository, and install the GitHub App on that single repository only.
+2. **Link your AI tools**: Open **Settings → Global root & symlinks** and link Claude Code, Codex, Cursor, etc. to `~/.agents/skills`.
+3. **Preview & sync**: Open **Sync**, review changes and resolve conflicts inline, then click **Apply Sync**. Repeat on another machine to download and recreate symlinks automatically.
 
 <details>
-<summary><strong>Complete 7-step walkthrough</strong></summary>
+<summary><strong>Full 7-step setup guide</strong></summary>
 
-### 1. Authorize GitHub
-
-Choose **Authorize with GitHub** and complete the Device Flow verification in your browser. Skill Sync checks the GitHub App installation after authorization.
-
-### 2. Create the Vault repository
-
-Open GitHub's new-repository page from Onboarding and create the repository that will hold your Skills. Use a private repository unless you intentionally want the files and history to be public.
-
-### 3. Start the GitHub App installation
-
-Return to Onboarding, open the GitHub App installation, and use **Check installation again** after completing the GitHub step.
-
-### 4. Grant access to the Vault only
-
-On GitHub, choose **Only select repositories**, select the single Vault repository, review the requested permissions, and install the App.
-
-### 5. Bind the ready Vault
-
-When Skill Sync confirms that the repository is ready, verify the owner, repository, and branch, then choose **Bind this Vault**.
-
-### 6. Preview and upload local Skills
-
-Review the discovered Skills and the planned upload. Select the items you want, then apply the plan to create the first Vault commit.
-
-### 7. Sync on another machine
-
-Install Skill Sync on the other computer and connect the same Vault. Review downloads and any conflicts, choose the desired content for each conflict, and apply the selected changes.
+1. **Authorize GitHub**: Click **Authorize with GitHub** and complete Device Flow verification in your browser.
+2. **Create a Vault repository**: Create a dedicated GitHub repository (choose **Private**).
+3. **Install the GitHub App**: Choose **Only select repositories** and grant access to your Vault repository only.
+4. **Bind a branch**: Confirm owner, repository, and branch, then click **Bind this Vault**.
+5. **Configure symlinks**: Add tools in **Settings → Global root & symlinks**; click **Merge & link** if a directory already contains Skills.
+6. **Upload your first commit**: Review the symlink config and pending uploads in **Sync**, then click **Apply Sync**.
+7. **Sync on another machine**: Bind the same Vault on your second machine to pull Skills and auto-link missing tool directories.
 
 </details>
 
-## Build from source
+## Vault Format & Privacy
 
-Prerequisites: Node.js 20+, the repository-managed Rust 1.88.0 toolchain, and the [Tauri v2 system dependencies](https://v2.tauri.app/start/prerequisites/). The application itself does not require Git; Git is needed here only to clone the source repository.
+- **Vault layout (`schema: 2`)**: Contains only `manifest.json` (Skills index + portable `symlinks` list) and `blobs/sha256/<sha256>.skill.zip` (deduplicated content-addressed archives). Legacy `schema: 1` Vaults are parsed seamlessly.
+- **Ignore rules**: Automatically ignores `.system`, `.git`, `node_modules`, `.env`, `.DS_Store`, cache folders, and `.log` files; add custom globs in Settings.
+- **Minimal permissions & zero telemetry**: Requests only **Contents: read/write** and **Metadata: read-only**. Credentials live in your OS keyring. No Git CLI, PAT, SSH, SaaS account, or telemetry.
+- **Large file support**: Automatically validates the 40-char Git SHA and falls back to the Git Blobs API for files over 1 MB.
+- **Recovery-aware apply**: Interrupted applies keep a recovery journal so resuming never blindly repeats finished steps.
+
+## Build from Source
+
+Prerequisites: Node.js 20+, Rust 1.88.0, and [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone https://github.com/TreatTrick/skill-sync.git
@@ -171,48 +101,16 @@ cd skill-sync
 npm install
 
 npm run tauri dev
-npm run tauri build
+npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
-## Development checks
-
-Run the complete check suite before submitting a change:
+## Development Checks
 
 ```bash
-npm run typecheck
-npm run format:check
-npm run lint
-npm run build
-npm run rust:fmt:check
-npm run rust:clippy
-npm run rust:test
+npm run typecheck && npm run format:check && npm run lint && npm run build
+npm run rust:fmt:check && npm run rust:clippy && npm run rust:test
 ```
-
-## Tech stack
-
-- [Tauri 2](https://v2.tauri.app/) desktop shell with a Rust 1.88.0 backend
-- [Svelte 5](https://svelte.dev/) and [SvelteKit](https://svelte.dev/docs/kit) with TypeScript
-- Tailwind CSS 4 and shadcn-svelte UI primitives
-- TanStack Svelte Query for remote state and Zod for response validation
-
-## Project structure
-
-```text
-src/
-  routes/
-  app/
-  modules/
-  shared/
-src-tauri/
-  src/
-docs/
-  github-base-refactor-design.md
-```
-
-## Contributing
-
-Discuss larger changes in [GitHub Issues](https://github.com/TreatTrick/skill-sync/issues) before implementation. Keep pull requests focused, run the complete development checks above, and submit them through [GitHub Pull Requests](https://github.com/TreatTrick/skill-sync/pulls).
 
 ## License
 
-[MIT](LICENSE) © 2026 TreatTrick
+[MIT](LICENSE) © TreatTrick

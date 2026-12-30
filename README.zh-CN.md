@@ -1,19 +1,15 @@
 <p align="center">
-  <img src="src-tauri/icons/icon.png" width="140" alt="Skill Sync 图标" />
-</p>
-
-<p align="center">
-  🌐 <strong>唯一官方网站：</strong> <a href="https://treattrick.github.io/skill-sync/">treattrick.github.io/skill-sync</a>
+  <img src="src-tauri/icons/icon.png" width="128" alt="Skill Sync 图标" />
 </p>
 
 <h1 align="center">Skill Sync</h1>
 
 <p align="center">
-  <strong>通过你自己的 GitHub Vault，让 AI agent Skills 在多台电脑之间保持同步。</strong>
+  <strong>所有 AI Skills 只存一份到 <code>~/.agents/skills</code>，用软链接共享给 Claude Code / Codex / Cursor / Gemini，再通过你的私有 GitHub 仓库跨电脑同步。</strong>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://treattrick.github.io/skill-sync/">官方网站</a>
 </p>
 
 <p align="center">
@@ -23,147 +19,81 @@
 </p>
 
 <p align="center">
-  <img src="gif/skillSyncChinese.gif" alt="Skill Sync 演示" width="720" />
+  <img src="gif/skillSyncChinese.gif" alt="Skill Sync v1.2.0 核心流程演示" width="840" />
 </p>
 
-<p align="center"><sub>界面演示使用示例数据。</sub></p>
+<p align="center"><sub>从「汇总已有目录并建立软链接」到「预览变更 → 行内解决冲突 → 一键同步」完整演示（示例数据）。</sub></p>
 
-## 下载
+## 立即下载（v1.2.0）
 
-以下是最新 **1.2.0** 版本的安装包，直接从 GitHub 下载：
-
-| 平台          | 下载                                                                                                                               | 类型       |
+| 平台          | 安装包                                                                                                                             | 类型       |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------- |
 | Windows x64   | [Skill.Sync_1.2.0_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64-setup.exe) | EXE 安装包 |
 | Windows x64   | [Skill.Sync_1.2.0_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64_en-US.msi) | MSI 安装包 |
 | Apple Silicon | [Skill.Sync_1.2.0_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_aarch64.dmg)     | macOS DMG  |
 
-由于当前 Windows 安装包未签名，安装时 Windows 可能显示安全警告。其它构建和历史版本请前往 [releases 页面](https://github.com/TreatTrick/skill-sync/releases)。
+> Windows 安装包当前未签名，安装时可能出现安全提示。更多历史版本请访问 [Releases 页面](https://github.com/TreatTrick/skill-sync/releases)。
 
-## 快速了解 Skill Sync
+## 一张图看懂原理
 
-Skills 仍然保存在各工具原本的目录中。Skill Sync 提供清晰的本地操作流程，通过你掌控的 GitHub 仓库在不同电脑之间同步它们。
+告别在多个工具目录里复制粘贴、云端存三份的麻烦：**本机只维护 `~/.agents/skills` 一份真实数据**，其他工具通过整目录软链接共用，软链接清单也作为配置同步到云端。
 
-### Vault 仓库始终由你掌控
-
-创建一个专用 GitHub 仓库作为 Vault。推荐使用私有仓库，让 Skill 文件只对你可见。
-
-### 只授权用于同步的仓库
-
-仅为 Vault 仓库安装 GitHub App。Skill Sync 只需要仓库内容读写权限和元数据只读权限，不需要访问你名下的所有仓库。
-
-### 所有变更先预览，后应用
-
-按冲突、删除、上传、下载和无法同步分组查看变更。可以直接在行内处理冲突和删除，展开查看路径及 base/local/remote hash，并在执行前核对上传、下载、删除和 commit 摘要。
-
-### 换一台电脑也能继续同步
-
-在另一台电脑连接同一个 Vault，即可下载远端 Skills。本地与远端变化会清楚展示，发生冲突时必须明确选择，不会静默覆盖已有修改。
-
-## 为什么选择 Skill Sync
-
-在不同电脑之间手动复制 Skills 不仅费事，也很容易用旧内容覆盖新修改。Skill Sync 为 Codex、Claude Code 和通用 agent Skills 提供一个 GitHub Vault（推荐私有），同时在本机完成扫描、比较和 apply。
-
-无需 SaaS 账号或自建同步服务，无需配置 Git、PAT 或 SSH，也没有遥测。
-
-## 核心亮点
-
-- **本地优先：** Skills 保留在各工具原本的目录中，通过你掌控的仓库同步（推荐私有）。
-- **变更清单一目了然：** 冲突、删除、上传、下载和无法同步按操作分组，已同步项目默认折叠。
-- **行内处理冲突：** 两端都发生修改时，可直接在行内选择保留本地、采用云端或跳过，并立即看到操作结果。
-- **执行前看清影响：** 底栏汇总已选项、上传、下载、删除、是否创建 commit 和未决定的冲突。
-- **删除默认暂缓：** 每项删除默认不处理；删除数量超过配置阈值时，还需在底栏勾选护栏确认。接受本地删除后，目录会进入本机 trash。
-- **按内容比较：** 使用 `base` / `local` / `remote` 三方内容 hash 判断真实变化，不依赖文件时间。
-- **可恢复的 apply：** apply 中断时保留恢复状态，继续执行时不会盲目重复已经完成的操作。
-
-## 工作方式
-
-1. 按应用内六步 **Onboarding** 引导，通过 GitHub App Device Flow 授权。
-2. 使用 selected repositories 安装 GitHub App，并将唯一一个仓库（推荐私有）绑定为 Vault。
-3. 进入 **Sync**，行内处理冲突和删除，确认执行摘要后 apply 已选变更。
-
-只有 Vault 就绪后才能进入工作区，后续配置位于 **Settings**。
-
-## 支持的目录
-
-V1 扫描以下固定的用户级 root：
-
-| Namespace     | Root               |
-| ------------- | ------------------ |
-| `agents`      | `~/.agents/skills` |
-| `codex`       | `~/.codex/skills`  |
-| `claude-code` | `~/.claude/skills` |
-
-项目级目录和自定义 root 不属于 V1。扫描会排除保留目录 `~/.codex/skills/.system`。
-
-## Vault 与同步模型
-
-Vault 只使用以下内容布局：
-
-```text
-manifest.json
-blobs/sha256/<sha256>.skill.zip
+```mermaid
+flowchart LR
+  C["Claude Code\n~/.claude/skills"] -- "目录软链接" --> A["全局主目录\n~/.agents/skills"]
+  X["Codex / Cursor\nGemini / 自定义目录"] -- "目录软链接" --> A
+  A <-- "三方哈希同步\n(Skills + 软链接配置)" --> V[("你的私有 GitHub Vault\nmanifest.json + blobs/")]
+  V <-- "换新电脑自动下载并建链" --> B["另一台电脑\n~/.agents/skills"]
 ```
 
-每个 Skill 都会打包为 canonical ZIP，其内容 hash 决定内容寻址的 blob 路径，manifest 则作为远端索引。Skill Sync 将上次成功同步的 `base` hash 与当前 `local`、`remote` hash 对比，从而判断上传、下载、删除和冲突。
+## 两大核心场景
 
-远端 Vault 不包含凭证、本机同步状态、trash 或恢复数据。协议与冲突处理细节请参阅 [GitHub Vault 设计](docs/github-base-refactor-design.md)。
+### 1. 只存一份，多工具软链接共享
 
-## 隐私与安全
+![全局目录与软链接管理界面](docs/images/symlinks-zh.png)
 
-- GitHub App 仅申请 **Contents: read and write** 与 **Metadata: read-only** 权限。
-- installation 必须使用 **selected repositories**，并且只向 Skill Sync 开放一个 Vault 仓库。
-- 私有仓库是推荐默认。公开仓库也可以使用，但其 Skill 文件和 Git 历史对所有人可见；绑定公开 Vault 前 Skill Sync 会要求你确认。
-- 凭证保存在操作系统 keyring 中，桌面应用不包含 GitHub App client secret 或 private key。
-- Skill Sync 没有遥测，也不运营 SaaS 账号或自建同步服务。
-- 删除远端内容只会移除 manifest 条目；接受本地删除时，Skill 目录会移入本机 trash，而不是永久删除。
-- apply 一旦产生持久化变更，后续失败会写入恢复状态；恢复继续完成前，不会开始新的同步任务。
+- **一键接入常用工具**：内置 Claude Code、Codex、Cursor、Gemini CLI、Antigravity、Windsurf、OpenCode 预设，也支持浏览添加任意自定义目录。
+- **已有目录安全汇总**：目标目录里已有 skills 时不会直接覆盖，点「汇总并链接」自动迁移到 `~/.agents/skills`，遇到重名可选择保留哪边并自动备份。
+- **跨平台开箱即用**：macOS/Linux 使用 `symlink`；Windows 无需管理员权限自动回退 Directory Junction；移除配置只拆链接，绝不删真实文件。
 
-## 开始使用
+### 2. 变更先预览，冲突行内解决
 
-1. 从上方的[下载](#下载)章节获取 Windows x64 或 Apple Silicon 安装包。
-2. 安装并启动 Skill Sync。由于当前 Windows 安装包未签名，Windows 可能显示安全警告。
-3. 在应用内 **Onboarding** 完成授权和 Vault 绑定。
-4. 进入 **Sync** 预览并 apply 第一份同步计划。
+![同步预览与软链接配置同步界面](docs/images/sync-zh.png)
 
-正常授权入口是 Onboarding。如果还没有仓库，Onboarding 可为你打开 GitHub 新建仓库页面；创建后安装或调整 GitHub App 并重新检查。如有需要，也可打开 [GitHub App 直接安装页面](https://github.com/apps/tt-skills-sync/installations/new)，选择 repositories，并且只向 App 授予一个 Vault 仓库的访问权限（推荐私有）。
+- **软链接配置随云端同步**：换新电脑拉取仓库后，不仅下载 skills，还会为不存在的目录自动创建软链接；已存在实体目录时提示手动合并。
+- **三方内容哈希比对**：使用 `base` / `local` / `remote` 内容 hash 判断真实变化，不依赖文件修改时间，支持大于 1 MB 的大文件下载。
+- **冲突与删除绝不瞎覆盖**：双端修改直接在行内选择「保留本地 / 使用云端 / 跳过」，删除默认暂缓并配有阈值护栏确认。
+
+## 3 步快速上手
+
+1. **授权并绑定 Vault**：打开应用按引导完成 GitHub Device Flow 登录，新建一个**私有仓库**并只把这个仓库授权给 Skill Sync。
+2. **添加工具软链接**：进入「设置 → 全局目录与软链接」，把 Claude Code、Codex、Cursor 等目录一键链接到 `~/.agents/skills`。
+3. **预览并同步**：回到「同步」查看变更、行内处理冲突后点击「执行同步」。在另一台电脑连接同一仓库即可自动拉取并还原软链接。
 
 <details>
-<summary><strong>完整 7 步教程</strong></summary>
+<summary><strong>展开查看完整 7 步图文说明</strong></summary>
 
-### 1. 授权 GitHub
-
-选择 **使用 GitHub 授权**，然后在浏览器中完成 Device Flow 验证。授权成功后，Skill Sync 会检查 GitHub App 的安装范围。
-
-### 2. 创建 Vault 仓库
-
-从 Onboarding 打开 GitHub 新建仓库页面，创建用于保存 Skills 的仓库。除非你有意公开文件和历史记录，否则请使用私有仓库。
-
-### 3. 开始安装 GitHub App
-
-返回 Onboarding，打开 GitHub App 安装页面；完成 GitHub 端的操作后，选择 **重新检查安装**。
-
-### 4. 只向 App 授权 Vault
-
-在 GitHub 中选择 **Only select repositories**，仅选中用于同步的 Vault 仓库，确认申请的权限后安装 App。
-
-### 5. 绑定已就绪的 Vault
-
-Skill Sync 确认仓库已就绪后，核对所有者、仓库和分支，然后选择 **绑定此 Vault**。
-
-### 6. 预览并上传本地 Skills
-
-检查扫描到的 Skills 和待上传计划，选择本次需要同步的项目，再应用计划并创建第一条 Vault 提交。
-
-### 7. 在另一台电脑同步
-
-在另一台电脑安装 Skill Sync 并连接同一个 Vault。检查待下载项和冲突，为每项冲突选择需要保留的内容，然后应用所选变更。
+1. **授权 GitHub**：点击「使用 GitHub 授权」，在浏览器输入验证码完成 Device Flow 登录。
+2. **新建 Vault 仓库**：从引导页打开 GitHub 创建仓库（推荐选择 **Private** 私有）。
+3. **安装 GitHub App**：只勾选刚刚新建的 Vault 仓库（**Only select repositories**），无需开放全部仓库权限。
+4. **绑定分支**：确认所有者、仓库和分支信息无误后点击「绑定此 Vault」。
+5. **配置软链接**：在「设置 → 全局目录与软链接」添加常用工具；如原目录已有 skills，点击「汇总并链接」安全合并。
+6. **首次同步上传**：在「同步」页核对软链接配置与待上传 skills，点击「执行同步」生成第一条 Vault commit。
+7. **在另一台电脑还原**：安装 Skill Sync 并绑定同一个 Vault，自动拉取全部 skills 并为缺失目录重建软链接。
 
 </details>
 
+## 技术细节与隐私安全
+
+- **Vault 结构（`schema: 2`）**：仅包含 `manifest.json`（skills 索引 + `symlinks` 可移植配置列表）和 `blobs/sha256/<sha256>.skill.zip`（内容寻址去重压缩包）。旧版 `schema: 1` Vault 升级后自动兼容读取。
+- **忽略规则**：内置忽略 `.system`、`.git`、`node_modules`、`.env`、`.DS_Store`、缓存目录与 `.log`，也可在设置中自定义 glob。
+- **最小权限与零遥测**：GitHub App 仅申请 **Contents: read/write** 和 **Metadata: read-only**；凭据存于系统钥匙串；无需安装 Git、PAT 或 SSH；无任何遥测或第三方服务器。
+- **大文件支持**：超过 1 MB 的 skill 包与 `manifest.json` 自动校验 SHA 并回退 Git Blobs API 下载。
+- **可恢复 apply**：同步中断时保留恢复状态，下次继续不会盲目重复已完成步骤。
+
 ## 从源码构建
 
-前置条件：Node.js 20+、仓库管理的 Rust 1.88.0 toolchain，以及 [Tauri v2 系统依赖](https://v2.tauri.app/start/prerequisites/)。应用本身不依赖 Git；这里只在克隆源码仓库时需要 Git。
+前置条件：Node.js 20+、Rust 1.88.0、[Tauri v2 系统依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ```bash
 git clone https://github.com/TreatTrick/skill-sync.git
@@ -171,48 +101,16 @@ cd skill-sync
 npm install
 
 npm run tauri dev
-npm run tauri build
+npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
 ## 开发检查
 
-提交改动前，请运行完整检查：
-
 ```bash
-npm run typecheck
-npm run format:check
-npm run lint
-npm run build
-npm run rust:fmt:check
-npm run rust:clippy
-npm run rust:test
+npm run typecheck && npm run format:check && npm run lint && npm run build
+npm run rust:fmt:check && npm run rust:clippy && npm run rust:test
 ```
 
-## 技术栈
+## 开源协议
 
-- [Tauri 2](https://v2.tauri.app/) 桌面应用外壳与 Rust 1.88.0 后端
-- [Svelte 5](https://svelte.dev/) 和 [SvelteKit](https://svelte.dev/docs/kit)，使用 TypeScript
-- Tailwind CSS 4 与 shadcn-svelte UI primitives
-- TanStack Svelte Query 管理远端状态，Zod 校验响应数据
-
-## 项目结构
-
-```text
-src/
-  routes/
-  app/
-  modules/
-  shared/
-src-tauri/
-  src/
-docs/
-  github-base-refactor-design.md
-```
-
-## 参与贡献
-
-较大的改动请先在 [GitHub Issues](https://github.com/TreatTrick/skill-sync/issues) 中讨论。Pull Request 应保持聚焦，提交前运行上面的完整开发检查，并通过 [GitHub Pull Requests](https://github.com/TreatTrick/skill-sync/pulls) 提交。
-
-## 许可证
-
-[MIT](LICENSE) © 2026 TreatTrick
+[MIT](LICENSE) © TreatTrick

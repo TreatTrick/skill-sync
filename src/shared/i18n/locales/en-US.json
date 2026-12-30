@@ -363,7 +363,7 @@
     "checking": "Checking…",
     "loadTitle": "Unable to check sync status",
     "pendingTitle": "{{count}} changes to review",
-    "awaitingTitle": "{{count}} need your decision",
+    "awaitingTitle": ", {{count}} need your decision",
     "deviceMeta": "This device {{device}} · {{count}} skills",
     "remoteVersion": "Remote version",
     "lastChecked": "Last checked {{time}}",
@@ -420,7 +420,7 @@
     "syncingHint": "Syncing; keep the app open",
     "collapseSynced": "Collapse",
     "symlinks": {
-      "title": "Symlink configuration",
+      "title": "Symlink config",
       "groupHint": "Only the list of symlinked directories is synced; skill files are never duplicated.",
       "localUpdate": "Local symlink config changed",
       "remoteUpdate": "Remote symlink config changed",
@@ -436,7 +436,7 @@
       "localCount": "{{count}} local",
       "remoteCount": "{{count}} remote",
       "empty": "Empty",
-      "needsAttention": "{{count}} symlink directorie(s) need attention in Settings (e.g. existing folders to merge).",
+      "needsAttention": "{{count}} symlink folder(s) need attention in Settings (e.g. existing folders to merge).",
       "manageAction": "Manage in Settings",
       "summaryLabel": "Symlink config",
       "warningHint": "Symlink warnings detected. Check Settings for details."

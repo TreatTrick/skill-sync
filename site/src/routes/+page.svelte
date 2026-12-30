@@ -3,6 +3,7 @@
   import FeatureCards from '../lib/components/FeatureCards.svelte'
   import Hero from '../lib/components/Hero.svelte'
   import HowItWorks from '../lib/components/HowItWorks.svelte'
+  import ProductShowcase from '../lib/components/ProductShowcase.svelte'
   import { i18n } from '../lib/i18n.svelte'
 </script>
 
@@ -11,6 +12,7 @@
 </svelte:head>
 
 <Hero />
+<ProductShowcase />
 <FeatureCards />
 <HowItWorks />
 <DownloadSection />
