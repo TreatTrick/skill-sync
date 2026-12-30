@@ -1,0 +1,166 @@
+name: sign-macos-updater
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.2.1)
+        required: true
+        type: string
+      asset_name:
+        description: Uploaded macOS updater tar.gz asset filename
+        required: false
+        default: Skill.Sync_aarch64.app.tar.gz
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sign-and-merge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Validate inputs and signing secret
+        env:
+          TAG: ${{ inputs.tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if ! [[ "$ASSET_NAME" =~ ^[A-Za-z0-9._-]+\.app\.tar\.gz$ ]]; then
+            echo "Invalid asset name: $ASSET_NAME" >&2
+            exit 1
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "Configure TAURI_SIGNING_PRIVATE_KEY before signing." >&2
+            exit 1
+          fi
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          mkdir -p work
+          gh release download "$TAG" --pattern "$ASSET_NAME" --pattern "latest.json" --dir work
+      - name: Sign macOS updater archive
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+          npx tauri signer sign "work/$ASSET_NAME" < /dev/null
+      - name: Verify signature against tauri.conf.json pubkey
+        env:
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import crypto from "node:crypto";
+
+            const assetName = process.env.ASSET_NAME;
+            const config = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            const pubkeyB64 = config.plugins.updater.pubkey.trim();
+            const sigB64 = fs.readFileSync(`work/${assetName}.sig`, "utf8").trim();
+            const data = fs.readFileSync(`work/${assetName}`);
+
+            const pubLines = Buffer.from(pubkeyB64, "base64").toString("utf8").trim().split(/\r?\n/);
+            const pubRaw = Buffer.from(pubLines[1], "base64");
+            const pubAlg = pubRaw.subarray(0, 2).toString("ascii");
+            const pubKeyId = pubRaw.subarray(2, 10);
+            const pubEd25519 = pubRaw.subarray(10, 42);
+            if (pubAlg !== "Ed" || pubRaw.length !== 42) {
+              throw new Error(`Invalid pubkey format: alg=${pubAlg}, len=${pubRaw.length}`);
+            }
+
+            const sigLines = Buffer.from(sigB64, "base64").toString("utf8").trim().split(/\r?\n/);
+            const sigRaw = Buffer.from(sigLines[1], "base64");
+            const sigAlg = sigRaw.subarray(0, 2).toString("ascii");
+            const sigKeyId = sigRaw.subarray(2, 10);
+            const sigBytes = sigRaw.subarray(10, 74);
+            if (sigRaw.length !== 74) {
+              throw new Error(`Invalid signature length: ${sigRaw.length}`);
+            }
+            if (!pubKeyId.equals(sigKeyId)) {
+              throw new Error(`Key ID mismatch: pub=${pubKeyId.toString("hex")}, sig=${sigKeyId.toString("hex")}`);
+            }
+
+            const trustedLine = sigLines[2];
+            const prefix = "trusted comment: ";
+            if (!trustedLine.startsWith(prefix)) {
+              throw new Error("Missing trusted comment in signature");
+            }
+            const trustedComment = Buffer.from(trustedLine.slice(prefix.length), "utf8");
+            const globalSig = Buffer.from(sigLines[3], "base64");
+
+            const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+            const publicKey = crypto.createPublicKey({
+              key: Buffer.concat([spkiPrefix, pubEd25519]),
+              format: "der",
+              type: "spki",
+            });
+
+            let message = data;
+            if (sigAlg === "ED") {
+              message = crypto.createHash("blake2b512").update(data).digest();
+            } else if (sigAlg !== "Ed") {
+              throw new Error(`Unsupported signature algorithm: ${sigAlg}`);
+            }
+
+            if (!crypto.verify(null, message, publicKey, sigBytes)) {
+              throw new Error("File signature verification failed");
+            }
+            if (!crypto.verify(null, Buffer.concat([sigBytes, trustedComment]), publicKey, globalSig)) {
+              throw new Error("Global signature verification failed");
+            }
+            console.log(`Signature verified OK (alg=${sigAlg}, keyId=${pubKeyId.toString("hex")})`);
+          '
+      - name: Merge macOS platforms into latest.json
+        env:
+          TAG: ${{ inputs.tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+
+            const tag = process.env.TAG;
+            const assetName = process.env.ASSET_NAME;
+            const repo = process.env.REPO;
+            const expectedVersion = tag.replace(/^v/, "");
+
+            const latest = JSON.parse(fs.readFileSync("work/latest.json", "utf8"));
+            if (latest.version !== expectedVersion) {
+              throw new Error(`latest.json version (${latest.version}) does not match tag (${expectedVersion})`);
+            }
+            if (!latest.platforms || typeof latest.platforms !== "object") {
+              throw new Error("latest.json is missing platforms object");
+            }
+
+            const signature = fs.readFileSync(`work/${assetName}.sig`, "utf8").trim();
+            const url = `https://github.com/${repo}/releases/download/${tag}/${assetName}`;
+            const entry = { signature, url };
+
+            latest.platforms["darwin-aarch64"] = entry;
+            latest.platforms["darwin-aarch64-app"] = entry;
+
+            fs.writeFileSync("work/latest.json", `${JSON.stringify(latest, null, 2)}\n`);
+            console.log("Updated platforms:", Object.keys(latest.platforms).join(", "));
+          '
+      - name: Upload signature and updated latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+        run: gh release upload "$TAG" "work/$ASSET_NAME.sig" "work/latest.json" --clobber
