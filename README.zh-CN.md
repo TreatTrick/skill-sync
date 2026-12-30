@@ -19,18 +19,18 @@
 </p>
 
 <p align="center">
-  <img src="gif/skillSyncChinese.gif" alt="Skill Sync v1.2.0 核心流程演示" width="840" />
+  <img src="gif/skillSyncChinese.gif" alt="Skill Sync v1.2.1 核心流程演示" width="840" />
 </p>
 
 <p align="center"><sub>从「汇总已有目录并建立软链接」到「预览变更 → 行内解决冲突 → 一键同步」完整演示（示例数据）。</sub></p>
 
-## 立即下载（v1.2.0）
+## 立即下载（v1.2.1）
 
 | 平台          | 安装包                                                                                                                             | 类型       |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| Windows x64   | [Skill.Sync_1.2.0_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64-setup.exe) | EXE 安装包 |
-| Windows x64   | [Skill.Sync_1.2.0_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64_en-US.msi) | MSI 安装包 |
-| Apple Silicon | [Skill.Sync_1.2.0_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_aarch64.dmg)     | macOS DMG  |
+| Windows x64   | [Skill.Sync_1.2.1_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_x64-setup.exe) | EXE 安装包 |
+| Windows x64   | [Skill.Sync_1.2.1_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_x64_en-US.msi) | MSI 安装包 |
+| Apple Silicon | [Skill.Sync_1.2.1_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_aarch64.dmg)     | macOS DMG  |
 
 > Windows 安装包当前未签名，安装时可能出现安全提示。更多历史版本请访问 [Releases 页面](https://github.com/TreatTrick/skill-sync/releases)。
 

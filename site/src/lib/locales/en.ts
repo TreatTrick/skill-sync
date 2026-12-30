@@ -4,18 +4,18 @@ export const en: Record<string, string> = {
   'nav.github': 'GitHub',
   'nav.releases': 'Releases',
 
-  'hero.badge': 'v1.2.0 · Single Global Root + Directory Symlinks',
+  'hero.badge': 'v1.2.1 · Single Global Root + Directory Symlinks',
   'hero.title':
     'Keep every AI Skill once, share via symlinks, sync across machines.',
   'hero.subtitle':
     'Store all Skills in ~/.agents/skills, link every AI tool to it with directory symlinks, and sync safely through your own private GitHub repository.',
-  'hero.cta.download': 'Download v1.2.0',
+  'hero.cta.download': 'Download v1.2.1',
   'hero.cta.github': 'View on GitHub',
   'hero.platforms':
     'Windows x64 · Apple Silicon · Open source · Zero telemetry',
   'hero.toolsLabel': 'One-click symlink presets for',
 
-  'showcase.aria': 'Skill Sync v1.2.0 demo video',
+  'showcase.aria': 'Skill Sync v1.2.1 demo video',
   'showcase.caption':
     'Full flow: merge an existing folder into ~/.agents/skills, preview changes, resolve a conflict inline, and apply sync (sample data).',
 
@@ -77,7 +77,7 @@ export const en: Record<string, string> = {
 
   'download.title': 'Download',
   'download.subtitle':
-    'Installers for the latest 1.2.0 release, direct from GitHub.',
+    'Installers for the latest 1.2.1 release, direct from GitHub.',
   'download.platform': 'Platform',
   'download.type': 'Type',
   'download.file': 'Download',

@@ -4,16 +4,16 @@ export const zh: Record<string, string> = {
   'nav.github': 'GitHub',
   'nav.releases': '发行版',
 
-  'hero.badge': 'v1.2.0 · 单一全局目录 + 整目录软链接',
+  'hero.badge': 'v1.2.1 · 单一全局目录 + 整目录软链接',
   'hero.title': '所有 AI Skills 只存一份，多工具软链接共享，跨电脑一键同步。',
   'hero.subtitle':
     '把 Skills 统一放在 ~/.agents/skills，通过目录软链接共享给所有 AI 工具，再经由你自己的私有 GitHub 仓库安全同步。',
-  'hero.cta.download': '下载 v1.2.0',
+  'hero.cta.download': '下载 v1.2.1',
   'hero.cta.github': '在 GitHub 上查看',
   'hero.platforms': 'Windows x64 · Apple Silicon · 开源免费 · 零遥测',
   'hero.toolsLabel': '支持通过软链接一键共享到',
 
-  'showcase.aria': 'Skill Sync v1.2.0 演示视频',
+  'showcase.aria': 'Skill Sync v1.2.1 演示视频',
   'showcase.caption':
     '完整演示：汇总已有目录建立软链接 → 预览变更 → 行内解决冲突 → 一键同步（示例数据）。',
 
@@ -72,7 +72,7 @@ export const zh: Record<string, string> = {
     '在同步页核对软链接配置与变更、处理冲突后执行；换电脑连接同一 Vault 自动还原。',
 
   'download.title': '下载',
-  'download.subtitle': '最新 1.2.0 版本的安装包，直接来自 GitHub。',
+  'download.subtitle': '最新 1.2.1 版本的安装包，直接来自 GitHub。',
   'download.platform': '平台',
   'download.type': '类型',
   'download.file': '下载',

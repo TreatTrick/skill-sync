@@ -2,6 +2,23 @@
 
 All notable changes to Skill Sync are documented here.
 
+## [1.2.1] - 2026-12-30
+
+### Added
+
+- Added merge conflict backup management under Settings (`Global root & symlinks`), displaying local backup count and disk usage with actions to open the backup folder or clear all backups after confirmation.
+- Refreshed the bilingual README and GitHub Pages landing site with real v1.2 screenshots, demos, and a product showcase section.
+
+### Changed
+
+- Clarified merge conflict resolution labels in the `Merge & link` dialog to name the concrete source directory path alongside `~/.agents/skills`.
+- Temporarily switched the GitHub release workflow to build Windows installers in CI while macOS Apple Silicon builds are generated locally during hosted macOS runner capacity constraints.
+- Updated application, website, Rust crate, and installer links to version `1.2.1`.
+
+### Fixed
+
+- Collapsed long conflict name lists inside the `Merge & link` dialog into a compact preview with an expandable scrollable list so dialog options and action buttons stay visible.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added

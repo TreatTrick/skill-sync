@@ -19,18 +19,18 @@
 </p>
 
 <p align="center">
-  <img src="gif/skillSyncEnglish.gif" alt="Skill Sync v1.2.0 interactive demo" width="840" />
+  <img src="gif/skillSyncEnglish.gif" alt="Skill Sync v1.2.1 interactive demo" width="840" />
 </p>
 
 <p align="center"><sub>End-to-end demo: merge an existing folder into <code>~/.agents/skills</code>, preview changes, resolve a conflict inline, and apply sync (sample data).</sub></p>
 
-## Download (v1.2.0)
+## Download (v1.2.1)
 
 | Platform      | Installer                                                                                                                          | Type          |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| Windows x64   | [Skill.Sync_1.2.0_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64-setup.exe) | EXE installer |
-| Windows x64   | [Skill.Sync_1.2.0_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_x64_en-US.msi) | MSI installer |
-| Apple Silicon | [Skill.Sync_1.2.0_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.0/Skill.Sync_1.2.0_aarch64.dmg)     | macOS DMG     |
+| Windows x64   | [Skill.Sync_1.2.1_x64-setup.exe](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_x64-setup.exe) | EXE installer |
+| Windows x64   | [Skill.Sync_1.2.1_x64_en-US.msi](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_x64_en-US.msi) | MSI installer |
+| Apple Silicon | [Skill.Sync_1.2.1_aarch64.dmg](https://github.com/TreatTrick/skill-sync/releases/download/v1.2.1/Skill.Sync_1.2.1_aarch64.dmg)     | macOS DMG     |
 
 > Windows may display a security warning because the current installer is unsigned. See the [Releases page](https://github.com/TreatTrick/skill-sync/releases) for all versions.
 

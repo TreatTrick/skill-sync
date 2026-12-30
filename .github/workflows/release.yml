@@ -15,9 +15,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - platform: macos-latest
-            args: --target aarch64-apple-darwin
-            targets: aarch64-apple-darwin
+          # Temporarily build Windows only in CI; macOS arm64 builds are run locally due to hosted runner capacity constraints.
           - platform: windows-latest
             args: ''
             targets: ''
