@@ -73,6 +73,15 @@ export type SymlinkBatchApplyResponse = z.infer<
   typeof symlinkBatchApplyResponseSchema
 >
 
+export const symlinkBackupStatsSchema = z.object({
+  path: z.string(),
+  exists: z.boolean(),
+  entries: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+})
+
+export type SymlinkBackupStats = z.infer<typeof symlinkBackupStatsSchema>
+
 const githubVaultStatusSchema = z.enum([
   'app_not_installed',
   'repository_forbidden',

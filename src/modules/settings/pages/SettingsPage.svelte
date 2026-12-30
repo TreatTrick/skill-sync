@@ -15,7 +15,14 @@ import { errorMessage, getAppState, getSymlinkOverview, openPath, resetIntroSeen
     toast,
   } from '@/shared/ui'
 
-import { clearSkillPackCache, disconnectGithub, getCacheStats, saveConfig } from '../api/configApi'
+import {
+  clearSkillPackCache,
+  clearSymlinkBackups,
+  disconnectGithub,
+  getCacheStats,
+  getSymlinkBackupStats,
+  saveConfig,
+} from '../api/configApi'
   import DisconnectGithubDialog from '../components/DisconnectGithubDialog.svelte'
   import GithubVaultCard from '../components/GithubVaultCard.svelte'
   import LimitsCard from '../components/LimitsCard.svelte'
@@ -43,11 +50,16 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
     queryKey: ['skill-pack-cache'],
     queryFn: getCacheStats,
   }))
+  const symlinkBackups = createQuery(() => ({
+    queryKey: ['symlink-backups'],
+    queryFn: getSymlinkBackupStats,
+  }))
   let config = $state<AppConfig | null>(null)
   let ignore = $state('')
   let prefilled = $state(false)
   let disconnectDialogOpen = $state(false)
   let clearCachePending = $state(false)
+  let clearBackupsPending = $state(false)
   let saving = $state(false)
   let saveFailed = $state(false)
   let activeSection = $state('preferences')
@@ -180,9 +192,27 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
       clearCachePending = false
     }
   }
+  const handleClearSymlinkBackups = async (): Promise<void> => {
+    if (clearBackupsPending) return
+    clearBackupsPending = true
+    try {
+      await clearSymlinkBackups()
+      toast.success(t('settings.symlinks.backupsCleared'))
+      await symlinkBackups.refetch()
+    } catch (error) {
+      toast.error(
+        t('settings.symlinks.backupsClearError', {
+          message: errorMessage(error),
+        }),
+      )
+    } finally {
+      clearBackupsPending = false
+    }
+  }
   const handleSymlinksChanged = async (): Promise<void> => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['symlink-overview'] }),
+      queryClient.invalidateQueries({ queryKey: ['symlink-backups'] }),
       queryClient.invalidateQueries({ queryKey: ['app-state'] }),
       queryClient.invalidateQueries({ queryKey: ['scan-skills'] }),
       queryClient.invalidateQueries({ queryKey: ['sync-plan'] }),
@@ -254,9 +284,13 @@ import SkillPackCacheCard from '../components/SkillPackCacheCard.svelte'
           <section id="settings-roots" class="sec">
             <h2>{t('settings.skillRoots')}</h2><p>{t('settings.skillRootsReadOnly')}</p>
             <SkillRootsSection
+              backups={symlinkBackups.data}
+              backupsLoading={symlinkBackups.isLoading}
+              clearBackupsPending={clearBackupsPending}
               isLoading={symlinks.isLoading}
               overview={symlinks.data}
               onChanged={handleSymlinksChanged}
+              onClearBackups={() => void handleClearSymlinkBackups()}
               onOpenPath={(path) => void openPath(path)}
               onCopyPath={(path) => void copyPath(path)}
             />

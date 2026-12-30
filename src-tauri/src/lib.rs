@@ -85,6 +85,8 @@ pub fn run() {
             commands::symlinks::apply_symlink_target,
             commands::symlinks::apply_all_symlinks,
             commands::symlinks::remove_symlink_target,
+            commands::symlinks::get_symlink_backup_stats,
+            commands::symlinks::clear_symlink_backups,
             commands::symlinks::pick_symlink_directory,
             commands::system::open_path,
             commands::github::start_github_device_flow,

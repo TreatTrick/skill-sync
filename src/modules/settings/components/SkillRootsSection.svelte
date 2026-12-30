@@ -17,6 +17,7 @@
   import type {
     ApplySymlinkResult,
     MergeConflictPolicy,
+    SymlinkBackupStats,
     SymlinkEntryStatus,
     SymlinkOverview,
   } from '@/shared/schemas'
@@ -45,12 +46,26 @@
   interface Props {
     isLoading: boolean
     overview: SymlinkOverview | undefined
+    backups: SymlinkBackupStats | undefined
+    backupsLoading: boolean
+    clearBackupsPending: boolean
     onChanged: () => void | Promise<void>
+    onClearBackups: () => void
     onOpenPath: (path: string) => void
     onCopyPath: (path: string) => void
   }
 
-  let { isLoading, overview, onChanged, onOpenPath, onCopyPath }: Props = $props()
+  let {
+    isLoading,
+    overview,
+    backups,
+    backupsLoading,
+    clearBackupsPending,
+    onChanged,
+    onClearBackups,
+    onOpenPath,
+    onCopyPath,
+  }: Props = $props()
 
   const PRESETS = [
     { labelKey: 'settings.symlinks.presets.claudeCode', path: '~/.claude/skills' },
@@ -74,6 +89,19 @@
   let removeTarget = $state<SymlinkEntryStatus | null>(null)
   let removeDialogOpen = $state(false)
   let unlinkLocal = $state(true)
+  let clearBackupsDialogOpen = $state(false)
+
+  const formatBytes = (value: number): string => {
+    if (value >= 1024 * 1024 * 1024) return `${(value / 1024 / 1024 / 1024).toFixed(1)} GiB`
+    if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MiB`
+    if (value >= 1024) return `${Math.round(value / 1024)} KiB`
+    return `${value} B`
+  }
+
+  const confirmClearBackups = (): void => {
+    clearBackupsDialogOpen = false
+    onClearBackups()
+  }
 
   const configuredKeys = $derived(
     new Set((overview?.links ?? []).map((entry) => entry.path.toLowerCase())),
@@ -417,6 +445,46 @@
       </Button>
     </div>
   </div>
+
+  <div class="srows">
+    <div class="srow root">
+      <div class="lab">
+        <b>{t('settings.symlinks.backupsTitle')}</b>
+        {#if backupsLoading || !backups}
+          <small>{t('sync.progress.working')}</small>
+        {:else}
+          <span class="path">{backups.path}</span>
+          <small class="text-muted-foreground">
+            {backups.entries > 0
+              ? t('settings.symlinks.backupsSummary', {
+                  count: backups.entries,
+                  size: formatBytes(backups.bytes),
+                })
+              : t('settings.symlinks.backupsEmpty')}
+          </small>
+        {/if}
+      </div>
+      <div class="ctl">
+        <Button
+          class="btn sm"
+          disabled={!backups?.exists}
+          onclick={() => backups && onOpenPath(backups.path)}
+          variant="outline"
+        >
+          <ExternalLink class="size-3.5" />{t('settings.symlinks.openBackupDir')}
+        </Button>
+        <Button
+          class="btn sm"
+          disabled={busy || clearBackupsPending || backupsLoading || !backups?.entries}
+          loading={clearBackupsPending}
+          onclick={() => (clearBackupsDialogOpen = true)}
+          variant="outline"
+        >
+          <Trash2 class="size-3.5" />{t('settings.symlinks.clearBackups')}
+        </Button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <Dialog bind:open={migrateDialogOpen}>
@@ -488,7 +556,7 @@
                 type="radio"
                 value="skip_existing"
               />
-              <span>{t('settings.symlinks.policySkip')}</span>
+              <span>{t('settings.symlinks.policySkip', { path: migrateTarget.path })}</span>
             </label>
             <label class="flex items-start gap-2 rounded-md border border-border p-2.5">
               <input
@@ -498,7 +566,7 @@
                 type="radio"
                 value="overwrite_target"
               />
-              <span>{t('settings.symlinks.policyOverwrite')}</span>
+              <span>{t('settings.symlinks.policyOverwrite', { path: migrateTarget.path })}</span>
             </label>
           </div>
         {/if}
@@ -544,6 +612,28 @@
       </Button>
       <Button disabled={busy} onclick={() => void confirmRemove()} variant="destructive">
         {t('settings.symlinks.confirmRemove')}
+      </Button>
+    </DialogFooter>
+  </DialogContent>
+</Dialog>
+
+<Dialog bind:open={clearBackupsDialogOpen}>
+  <DialogContent>
+    <DialogHeader>
+      <DialogTitle>{t('settings.symlinks.clearBackupsTitle')}</DialogTitle>
+      <DialogDescription>
+        {t('settings.symlinks.clearBackupsConfirm', {
+          count: backups?.entries ?? 0,
+          size: formatBytes(backups?.bytes ?? 0),
+        })}
+      </DialogDescription>
+    </DialogHeader>
+    <DialogFooter>
+      <Button onclick={() => (clearBackupsDialogOpen = false)} variant="outline">
+        {t('common.actions.cancel')}
+      </Button>
+      <Button onclick={confirmClearBackups} variant="destructive">
+        {t('settings.symlinks.clearBackups')}
       </Button>
     </DialogFooter>
   </DialogContent>

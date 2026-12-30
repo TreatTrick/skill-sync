@@ -5,8 +5,10 @@ use tauri_plugin_dialog::DialogExt;
 
 use super::*;
 use crate::symlink::{
-    apply_symlink, canonicalize_targets, inspect_all_symlinks, normalize_symlink_path, symlink_key,
-    unlink_symlink, ApplySymlinkResult, MergeConflictPolicy, SymlinkOverview, SymlinkTarget,
+    apply_symlink, canonicalize_targets, clear_symlink_backups as clear_symlink_backups_impl,
+    inspect_all_symlinks, inspect_symlink_backups, normalize_symlink_path, symlink_key,
+    unlink_symlink, ApplySymlinkResult, MergeConflictPolicy, SymlinkBackupStats, SymlinkOverview,
+    SymlinkTarget,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +220,36 @@ pub(crate) async fn remove_symlink_target(
     }
     .await;
     log_command_result("remove_symlink_target", result)
+}
+
+#[tauri::command]
+pub(crate) async fn get_symlink_backup_stats(
+    state: State<'_, AppRuntime>,
+) -> Result<SymlinkBackupStats> {
+    let result = async {
+        let _gate = state.gate.inner.read().await;
+        let config_dir = config_dir()?;
+        run_blocking(move || Ok(inspect_symlink_backups(&config_dir))).await
+    }
+    .await;
+    log_command_result("get_symlink_backup_stats", result)
+}
+
+#[tauri::command]
+pub(crate) async fn clear_symlink_backups(
+    state: State<'_, AppRuntime>,
+) -> Result<SymlinkBackupStats> {
+    let result = async {
+        let _gate = state.gate.inner.write().await;
+        let config_dir = config_dir()?;
+        run_blocking(move || {
+            clear_symlink_backups_impl(&config_dir)?;
+            Ok(inspect_symlink_backups(&config_dir))
+        })
+        .await
+    }
+    .await;
+    log_command_result("clear_symlink_backups", result)
 }
 
 #[tauri::command]

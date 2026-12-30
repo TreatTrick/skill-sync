@@ -21,6 +21,17 @@ pub(crate) struct SymlinkTarget {
     pub label: Option<String>,
 }
 
+const SYMLINK_BACKUPS_DIR: &str = "symlink-backups";
+
+/// 本机软链接合并冲突备份目录的统计信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SymlinkBackupStats {
+    pub path: String,
+    pub exists: bool,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
 /// 单个软链接在当前机器上的实时状态。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -659,8 +670,7 @@ fn migrate_directory_and_link(
             .and_then(|n| n.to_str())
             .unwrap_or("skills")
             .to_string();
-        let path = config_dir
-            .join("symlink-backups")
+        let path = symlink_backups_dir(config_dir)
             .join(format!("{timestamp}-{slug}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&path)?;
         *backup_root = Some(path.clone());
@@ -780,6 +790,105 @@ fn remove_entry(path: &Path) -> Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// 返回本机软链接合并冲突备份根目录。
+fn symlink_backups_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(SYMLINK_BACKUPS_DIR)
+}
+
+fn is_os_metadata_file(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db")
+}
+
+/// 统计普通文件与目录字节数，遇到软链接时直接忽略避免越界跟随。
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let Ok(read_dir) = fs::read_dir(path) else {
+            return 0;
+        };
+        return read_dir
+            .flatten()
+            .map(|entry| dir_size_bytes(&entry.path()))
+            .sum();
+    }
+    0
+}
+
+/// 读取本机软链接合并冲突备份目录的条目数与占用空间。
+pub(crate) fn inspect_symlink_backups(config_dir: &Path) -> SymlinkBackupStats {
+    let root = symlink_backups_dir(config_dir);
+    let path_str = root.to_string_lossy().to_string();
+    let Ok(meta) = fs::symlink_metadata(&root) else {
+        return SymlinkBackupStats {
+            path: path_str,
+            exists: false,
+            entries: 0,
+            bytes: 0,
+        };
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return SymlinkBackupStats {
+            path: path_str,
+            exists: false,
+            entries: 0,
+            bytes: 0,
+        };
+    }
+
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(read_dir) = fs::read_dir(&root) {
+        for entry in read_dir.flatten() {
+            if entry.file_name().to_str().is_some_and(is_os_metadata_file) {
+                continue;
+            }
+            entries += 1;
+            bytes += dir_size_bytes(&entry.path());
+        }
+    }
+    SymlinkBackupStats {
+        path: path_str,
+        exists: true,
+        entries,
+        bytes,
+    }
+}
+
+/// 清空本机软链接合并冲突备份目录，返回删除的备份条目数。
+pub(crate) fn clear_symlink_backups(config_dir: &Path) -> Result<usize> {
+    let root = symlink_backups_dir(config_dir);
+    let meta = match fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AppError::Blocked(
+            "symlink backup path is not a regular directory".into(),
+        ));
+    }
+
+    let mut removed = 0usize;
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let is_metadata = entry.file_name().to_str().is_some_and(is_os_metadata_file);
+        remove_entry(&entry.path())?;
+        if !is_metadata {
+            removed += 1;
+        }
+    }
+    drop(fs::remove_dir(&root));
+    Ok(removed)
 }
 
 /// 仅对 `Missing` 状态自动创建软链接；非空目录/错误指向/文件冲突不强行覆盖，返回 warning。
@@ -1102,6 +1211,70 @@ mod tests {
             &canonical_skill_root(home.path())
         ));
         assert!(!is_dir_link(&codex));
+    }
+
+    #[test]
+    fn inspect_symlink_backups_reports_empty_when_missing() {
+        let cfg = tempfile::tempdir().unwrap();
+        let stats = inspect_symlink_backups(cfg.path());
+        assert!(!stats.exists);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.bytes, 0);
+        assert_eq!(clear_symlink_backups(cfg.path()).unwrap(), 0);
+    }
+
+    #[test]
+    fn inspect_and_clear_symlink_backups_after_conflict_merge() {
+        let home = tempdir_home();
+        let cfg = tempfile::tempdir().unwrap();
+        let canonical = canonical_skill_root(home.path());
+        make_skill(&canonical, "shared", "canonical version");
+
+        let claude = home.path().join(".claude/skills");
+        make_skill(&claude, "shared", "claude version");
+
+        let target = SymlinkTarget {
+            path: "~/.claude/skills".into(),
+            label: None,
+        };
+        let res = apply_symlink(
+            &target,
+            home.path(),
+            cfg.path(),
+            MergeConflictPolicy::SkipExisting,
+        )
+        .unwrap();
+        assert!(res.backup_path.is_some());
+
+        let stats = inspect_symlink_backups(cfg.path());
+        assert!(stats.exists);
+        assert_eq!(stats.entries, 1);
+        assert!(stats.bytes > 0);
+
+        // 操作系统元数据文件不计入备份数量
+        fs::write(symlink_backups_dir(cfg.path()).join(".DS_Store"), b"meta").unwrap();
+        let stats_with_meta = inspect_symlink_backups(cfg.path());
+        assert_eq!(stats_with_meta.entries, 1);
+
+        assert_eq!(clear_symlink_backups(cfg.path()).unwrap(), 1);
+        let after = inspect_symlink_backups(cfg.path());
+        assert!(!after.exists);
+        assert_eq!(after.entries, 0);
+        assert_eq!(after.bytes, 0);
+
+        // 清理备份不会影响主目录或已建立的软链接
+        assert!(canonical.join("shared/SKILL.md").exists());
+        assert!(is_link_pointing_to(&claude, &canonical));
+    }
+
+    #[test]
+    fn clear_symlink_backups_rejects_file_or_symlink() {
+        let cfg = tempfile::tempdir().unwrap();
+        fs::write(symlink_backups_dir(cfg.path()), b"not a directory").unwrap();
+        assert!(matches!(
+            clear_symlink_backups(cfg.path()),
+            Err(AppError::Blocked(_))
+        ));
     }
 
     fn tempdir_home() -> tempfile::TempDir {

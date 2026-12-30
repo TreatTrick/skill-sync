@@ -2,12 +2,14 @@ import { invokeCmd } from '@/shared/lib'
 import {
   appConfigSchema,
   cacheStatsSchema,
+  symlinkBackupStatsSchema,
   symlinkBatchApplyResponseSchema,
   symlinkMutationResponseSchema,
   symlinkOverviewSchema,
   type AppConfig,
   type CacheStats,
   type MergeConflictPolicy,
+  type SymlinkBackupStats,
   type SymlinkBatchApplyResponse,
   type SymlinkMutationResponse,
   type SymlinkOverview,
@@ -77,6 +79,16 @@ export const removeSymlinkTarget = async (args: {
       path: args.path,
       unlinkLocal: args.unlinkLocal,
     }),
+  )
+
+export const getSymlinkBackupStats = async (): Promise<SymlinkBackupStats> =>
+  symlinkBackupStatsSchema.parse(
+    await invokeCmd<unknown>('get_symlink_backup_stats'),
+  )
+
+export const clearSymlinkBackups = async (): Promise<SymlinkBackupStats> =>
+  symlinkBackupStatsSchema.parse(
+    await invokeCmd<unknown>('clear_symlink_backups'),
   )
 
 export const pickSymlinkDirectory = async (): Promise<string | null> => {
